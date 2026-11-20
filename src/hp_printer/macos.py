@@ -30,8 +30,8 @@ from .config import (
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import IPPError, parse, request
 from .macos_keychain import delete
+from .macos_status import QUEUE_NAME, read_status
 
-QUEUE_NAME = "icthub_hp_deskjet_4900"
 LABEL = "top.icthub.printer.agent"
 AGENT_DIR = Path.home() / "Library/LaunchAgents"
 PLIST = AGENT_DIR / f"{LABEL}.plist"
@@ -73,32 +73,7 @@ def _lan_available():
 
 
 def _status():
-    try:
-        response = _run(["/usr/bin/lpstat", "-v", QUEUE_NAME])
-        uri = response.stdout.partition(": ")[2].strip() if response.returncode == 0 else ""
-        remote = "127.0.0.1" in uri
-        route = "remote" if remote else ("lan" if uri else "")
-        login_required = False
-        if remote:
-            try:
-                health = httpx.get(f"http://127.0.0.1:{LOCAL_PORT}/health", timeout=0.5, trust_env=False).json()
-                if health.get("service") == "icthub-printer-agent":
-                    route = health.get("route") if health.get("route") in ("lan", "remote") else route
-                    login_required = health.get("loginRequired") is True
-            except (httpx.HTTPError, ValueError):
-                pass
-        try:
-            tokens = load_tokens()
-            TokenVerifier().verify(tokens.get("access_token", ""))
-            logged_in = True
-        except (AuthError, OSError, ValueError, KeyError):
-            logged_in = False
-        return {
-            "stage": "status", "installed": bool(uri), "route": route,
-            "loggedIn": logged_in, "loginRequired": login_required,
-        }
-    except (OSError, subprocess.TimeoutExpired):
-        return {"stage": "status", "installed": False, "route": "", "loggedIn": False}
+    return read_status()
 
 
 def _authorize(allow_browser=True):
@@ -202,8 +177,7 @@ def _login():
 
 
 def _uninstall():
-    current = _status()
-    if current["installed"]:
+    if _run(["/usr/bin/lpstat", "-v", QUEUE_NAME]).returncode == 0:
         _admin_lpadmin(["-x", QUEUE_NAME])
     _stop_agent()
     delete()
