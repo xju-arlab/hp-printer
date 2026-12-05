@@ -3,64 +3,43 @@
 
 Enhancements applied to drv:///hpcups.drv/hp-deskjet_4900_series.ppd:
 1. Prioritize KGray (pure black cartridge) before CMYGray while keeping RGB (Color) as default,
-   so IPP print-color-mode=monochrome never wastes tri-color CMY ink.
-2. Add standard *cupsPrintQuality (Draft=300dpi FastDraft, Normal=600dpi crisp default,
-   High=1200x1200dpi printhead physical limit) so macOS/Windows/iOS Cmd+P maps print-quality
-   directly to the optimal hpcups OutputType and HWResolution.
-3. Add *APPrinterPreset entries for clean IPP preset mapping across Draft, Normal, Color, and Photo.
+   so IPP print-color-mode=monochrome (Draft & Normal) uses 100% black ink with zero CMY waste.
+2. Expose standard *Resolution (300/600/1200 dpi, default 600 dpi) so CUPS advertises true
+   printer-resolution-supported (300x300dpi, 600x600dpi, 1200x1200dpi) instead of falling back
+   to 300x300dpi.
+3. Replace vendor *OutputMode with standard *cupsPrintQuality (Draft=300dpi FastDraft,
+   Normal=600dpi crisp default, High=1200x1200dpi printhead physical limit) so CUPS advertises
+   print-quality-supported [3, 4, 5] and maps macOS/Windows/iOS Cmd+P quality directly to the
+   optimal hpcups OutputType and HWResolution.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-MARKER = "*% hp-printer-tuned: v1"
+MARKER = "*% hp-printer-tuned: v2"
 
-CUPS_PRINT_QUALITY_BLOCK = """*% hp-printer-tuned: v1
-*OpenUI *cupsPrintQuality/Quality Preset: PickOne
+QUALITY_AND_RESOLUTION_BLOCK = """*% hp-printer-tuned: v2
+*OpenUI *Resolution/Resolution: PickOne
+*OrderDependency: 10 AnySetup *Resolution
+*DefaultResolution: 600dpi
+*Resolution 300dpi/300 dpi: "<</HWResolution[300 300]>>setpagedevice"
+*Resolution 600dpi/600 dpi: "<</HWResolution[600 600]>>setpagedevice"
+*Resolution 1200dpi/1200 dpi: "<</HWResolution[1200 1200]>>setpagedevice"
+*CloseUI: *Resolution
+*OpenUI *cupsPrintQuality/Print Quality: PickOne
 *OrderDependency: 15 AnySetup *cupsPrintQuality
 *DefaultcupsPrintQuality: Normal
 *cupsPrintQuality Draft/Draft (300 dpi Fast): "<</OutputType(-2)/HWResolution[300 300]>>setpagedevice"
 *cupsPrintQuality Normal/Normal (600 dpi): "<</OutputType(0)/HWResolution[600 600]>>setpagedevice"
 *cupsPrintQuality High/Best (1200 dpi Photo): "<</OutputType(2)/HWResolution[1200 1200]>>setpagedevice"
 *CloseUI: *cupsPrintQuality
-*APPrinterPreset Gray_with_Paper_Auto-Detect_-_Draft/Black and White - Draft: "
-  *ColorModel KGray
-  *cupsPrintQuality Draft
-  *MediaType Plain
-  com.apple.print.preset.graphicsType General
-  com.apple.print.preset.quality low
-"
-*End
-*APPrinterPreset Gray_with_Paper_Auto-Detect/Black and White: "
-  *ColorModel KGray
-  *cupsPrintQuality Normal
-  *MediaType Plain
-  com.apple.print.preset.graphicsType General
-  com.apple.print.preset.quality mid
-"
-*End
-*APPrinterPreset Color_with_Paper_Auto-Detect/Color: "
-  *ColorModel RGB
-  *cupsPrintQuality Normal
-  *MediaType Plain
-  com.apple.print.preset.graphicsType General
-  com.apple.print.preset.quality mid
-"
-*End
-*APPrinterPreset Photo_with_Paper_Auto-Detect/Color - High Resolution: "
-  *ColorModel RGB
-  *cupsPrintQuality High
-  *MediaType Plain
-  com.apple.print.preset.graphicsType Photo
-  com.apple.print.preset.quality high
-"
-*End
 """
 
 CMY_LINE = '*ColorModel CMYGray/High Quality Grayscale: "<</cupsColorSpace 1/cupsBitsPerColor 8/cupsRowStep 1>>setpagedevice"'
@@ -68,7 +47,7 @@ K_LINE = '*ColorModel KGray/Black Only Grayscale: "<</cupsColorSpace 1/cupsBitsP
 
 
 def tune_ppd_text(text: str) -> str:
-    """Return tuned PPD text; idempotent when applied multiple times."""
+    """Return tuned PPD text; idempotent when applied multiple times (and upgrades v1 -> v2)."""
     lines = text.splitlines()
 
     # 1. Ensure KGray appears before CMYGray so IPP monochrome picks pure black ink.
@@ -88,12 +67,23 @@ def tune_ppd_text(text: str) -> str:
 
     result = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
-    # 3. Insert *cupsPrintQuality and *APPrinterPreset block once right after *CloseUI: *OutputMode.
-    if MARKER not in result and "*OpenUI *cupsPrintQuality" not in result:
-        anchor = "*CloseUI: *OutputMode\n"
-        if anchor not in result:
-            raise ValueError("Expected '*CloseUI: *OutputMode' in hpcups PPD")
-        result = result.replace(anchor, anchor + CUPS_PRINT_QUALITY_BLOCK, 1)
+    if MARKER in result:
+        return result
+
+    # Strip any earlier v1 block before applying v2 cleanly.
+    result = re.sub(
+        r"\*% hp-printer-tuned: v1\n.*?(?=\*OpenUI \*InputSlot|\Z)",
+        "",
+        result,
+        flags=re.S,
+    )
+
+    # 3. Replace vendor *OutputMode block with standard *Resolution + *cupsPrintQuality.
+    output_mode_re = re.compile(r"\*OpenUI \*OutputMode/[^\n]*\n.*?\*CloseUI: \*OutputMode\n", re.S)
+    if output_mode_re.search(result):
+        result = output_mode_re.sub(QUALITY_AND_RESOLUTION_BLOCK, result, count=1)
+    else:
+        raise ValueError("Expected '*OpenUI *OutputMode' block in hpcups PPD")
 
     return result
 

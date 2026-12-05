@@ -67,8 +67,14 @@ if [[ -f "$ppd_file" && -f "$release/scripts/tune-hpcups-ppd.py" ]] && grep -q '
   else
     ppd_state=$(python3 "$release/scripts/tune-hpcups-ppd.py" "$ppd_file")
     if [[ "$ppd_state" == "updated" ]]; then
+      rm -f "/var/cache/cups/${PRINTER_QUEUE}.data"
       systemctl restart cups
-      lpadmin -p "$PRINTER_QUEUE" -o ColorModel=RGB -o OutputMode=Normal -o cupsPrintQuality=Normal
+      lpadmin -p "$PRINTER_QUEUE" \
+        -o ColorModel-default=RGB \
+        -o Resolution-default=600dpi \
+        -o cupsPrintQuality-default=Normal \
+        -o print-color-mode-default=color \
+        -o print-quality-default=4
       cupsenable "$PRINTER_QUEUE"
       cupsaccept "$PRINTER_QUEUE"
     fi
