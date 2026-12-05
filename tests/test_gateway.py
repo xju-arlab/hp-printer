@@ -58,13 +58,22 @@ def test_auth_before_upstream(environment):
     assert calls == []
 
 
-def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path):
+def test_camera_continues_after_completion_for_the_same_viewer(tmp_path, monkeypatch):
     owner = owner_key({"iss": ISSUER, "sub": "user-a"})
     device = "a" * 43
     other_device = "b" * 43
     state = 5
     captured = 0
     finish_during_batch = False
+    printer_state = 3
+    offset = 0
+    class Clock:
+        time = staticmethod(time.time)
+
+        @staticmethod
+        def monotonic():
+            return time.monotonic() + offset
+    monkeypatch.setattr("hp_printer.camera_access.time", Clock)
     batch_cursors = []
 
     def backend(req):
@@ -84,6 +93,8 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
         reply.code = 0
         if incoming.code == 5:
             reply.groups.append(Group(2, [Attribute(0x21, b"job-id", struct.pack("!i", 42))]))
+        if incoming.code == 0x000B:
+            reply.groups.append(Group(4, [Attribute(0x23, b"printer-state", struct.pack("!i", printer_state))]))
         if incoming.code == 9:
             reply.groups.append(Group(2, [
                 Attribute(0x42, b"job-originating-user-name", owner.encode()),
@@ -129,10 +140,17 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
         assert batch_cursors[0][:2] == ("123456", "48")
         assert 0 <= time.monotonic() - batch_cursors[0][2] < 5
         finish_during_batch = True
-        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 403
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).content == b"camera batch"
+        assert client.get(CAMERA_FRAME_PATH, headers=headers()).content == b"camera jpeg"
+        assert client.get(CAMERA_FRAME_PATH, headers=headers(other_device)).status_code == 403
+        assert captured == 2
 
-        assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
-        assert captured == 1
+        printer_state = 4
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 403
+        printer_state = 3
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 200
+        offset = 91
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 403
 
 
 def test_read_and_submit_identity(environment):

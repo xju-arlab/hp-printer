@@ -43,18 +43,16 @@ final class MonitorCamera: ObservableObject {
         }
     }
 
-    func stop(clear: Bool = true) {
+    func stop() {
         task?.cancel()
         task = nil
         onFirstFrame = nil
         active = false
         pending.removeAll(keepingCapacity: true)
-        if clear {
-            frame = nil
-            displayedStamp = 0
-            receivedStamp = 0
-            lastSuccess = .distantPast
-        }
+        frame = nil
+        displayedStamp = 0
+        receivedStamp = 0
+        lastSuccess = .distantPast
     }
 
     private func playFrames() async {
@@ -139,7 +137,6 @@ final class MonitorCamera: ObservableObject {
             return enqueue([Frame(stamp: stamp ?? displayedStamp + 1, bytes: bytes)])
         }
         guard !Task.isCancelled, Date().timeIntervalSince(lastSuccess) >= 2 else { return false }
-        frame = nil
         switch code {
         case 401: status = "正在确认画面权限"
         case 403: status = "等待任务画面"

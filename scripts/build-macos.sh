@@ -15,9 +15,11 @@ STAGE="$WORK/dmg"
 OUT="$ROOT/dist/ICTHubPrinter-macos-$ARCH.dmg"
 
 cd "$ROOT"
+(cd "$ROOT/macos/campus-relay" && CGO_ENABLED=0 go build -trimpath -o "$WORK/ICTHubCampusRelay" .)
 uv sync --locked --python 3.12 --group build
 uv run --locked --python 3.12 pyinstaller --noconfirm --clean --onefile \
   --name ICTHubPrinterBackend --paths src \
+  --add-binary "$WORK/ICTHubCampusRelay:." \
   --add-data "$ROOT/src/hp_printer/printer-lan-ca.pem:hp_printer" \
   --collect-submodules uvicorn --collect-submodules hp_printer \
   --distpath "$WORK/backend" --workpath "$WORK/pyinstaller" \
@@ -25,6 +27,18 @@ uv run --locked --python 3.12 pyinstaller --noconfirm --clean --onefile \
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET" "$STAGE" "$ROOT/dist"
 cp "$ROOT/macos/Info.plist" "$APP/Contents/Info.plist"
+(
+  cd "$ROOT/macos/campus-relay"
+  license_dir="$APP/Contents/Resources/CampusRelayLicenses"
+  while IFS=$'\t' read -r module directory; do
+    [ -n "$directory" ] || continue
+    for license in "$directory/LICENSE" "$directory/COPYING" "$directory/NOTICE" "$directory/PATENTS"; do
+      [ -f "$license" ] || continue
+      mkdir -p "$license_dir/$module"
+      cp "$license" "$license_dir/$module/"
+    done
+  done < <(go list -m -f '{{if not .Main}}{{.Path}}{{"\t"}}{{.Dir}}{{end}}' all)
+)
 cp "$WORK/backend/ICTHubPrinterBackend" "$APP/Contents/MacOS/ICTHubPrinterBackend"
 swiftc -parse-as-library -swift-version 5 -O -target "$ARCH-apple-macosx13.0" \
   -framework AppKit -framework SwiftUI \

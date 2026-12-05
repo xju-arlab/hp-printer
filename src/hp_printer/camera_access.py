@@ -3,6 +3,7 @@
 import re
 import struct
 import time
+from dataclasses import dataclass
 
 from .ipp import Attribute, parse, request
 
@@ -18,6 +19,7 @@ MAX_BATCH_BYTES = 512 * 1024
 MAX_BATCH_FRAMES = 24
 MAX_BUFFERED_BATCH_FRAMES = 48
 MAX_FRAME_CURSOR = (1 << 63) - 1
+VIEW_IDLE_SECONDS = 90
 
 
 def monitor_key(headers):
@@ -25,11 +27,28 @@ def monitor_key(headers):
     return value if re.fullmatch(r"[a-zA-Z0-9_-]{43}", value) else ""
 
 
+@dataclass(frozen=True)
+class CameraJob:
+    owner: str
+    device: str
+    expires: float
+    ready_at: float | None
+
+
+@dataclass
+class CameraView:
+    job: CameraJob
+    expires: float
+    completed: bool = False
+
+
 class CameraAccess:
     def __init__(self, cups_url):
         self.cups_url = cups_url
         self.jobs = {}
         self.devices = {}
+        self.latest_job = None
+        self.view = None
 
     def authorize_device(self, owner, device, expires):
         if not device or not isinstance(expires, (int, float)):
@@ -46,53 +65,84 @@ class CameraAccess:
         return None
 
     def created(self, job_id, owner, device, ready):
+        self.latest_job = job_id
+        self.view = None
         if device:
             now = time.monotonic()
-            self.jobs[job_id] = (owner, device, ready, now + 2 * 3600, now)
+            self.jobs[job_id] = CameraJob(owner, device, now + 2 * 3600, now if ready else None)
             while len(self.jobs) > 256:
                 del self.jobs[next(iter(self.jobs))]
         else:
             self.jobs.pop(job_id, None)
 
     def document_sent(self, job_id, owner, device):
-        entry = self.jobs.get(job_id)
-        if entry and entry[:2] == (owner, device) and not entry[2]:
-            self.jobs[job_id] = (*entry[:2], True, entry[3], time.monotonic())
+        job = self.jobs.get(job_id)
+        if job and (job.owner, job.device) == (owner, device) and job.ready_at is None:
+            self.jobs[job_id] = CameraJob(owner, device, job.expires, time.monotonic())
 
-    async def active_job_since(self, client, owner, device):
+    async def _query(self, client, message):
+        response = await client.post(self.cups_url, content=message.encode(), timeout=3,
+                                     headers={"Content-Type": "application/ipp"})
+        response.raise_for_status()
+        return parse(response.content, allow_document=False)
+
+    async def _completed_view_since(self, client, view):
+        # A document submitted outside this gateway can also start using the physical printer.
+        message = request(0x000B, self.cups_url.replace("http://", "ipp://", 1))
+        message.replace(b"requested-attributes", 0x44, b"printer-state")
+        current = await self._query(client, message)
+        if (self.view is not view or time.monotonic() >= view.expires
+                or current.code >= 0x400 or current.values(b"printer-state", 4) != [struct.pack("!i", 3)]):
+            return None
+        view.expires = time.monotonic() + VIEW_IDLE_SECONDS
+        return view.job.ready_at
+
+    async def view_since(self, client, owner, device):
         if not device:
             return None
         now = time.monotonic()
-        for job_id, grant in reversed(list(self.jobs.items())):
-            if grant[3] <= now:
+        view = self.view
+        if view and view.completed and view.expires > now and (view.job.owner, view.job.device) == (owner, device):
+            return await self._completed_view_since(client, view)
+
+        for job_id, job in reversed(list(self.jobs.items())):
+            if job.expires <= now:
                 self.jobs.pop(job_id, None)
                 continue
-            if grant[:3] != (owner, device, True):
+            if job.ready_at is None or (job.owner, job.device) != (owner, device):
                 continue
-            job = request(0x0009, self.cups_url.replace("http://", "ipp://", 1))
-            job.replace(b"job-id", 0x21, struct.pack("!i", job_id))
-            job.replace(b"requesting-user-name", 0x42, owner.encode())
-            job.replace(b"requested-attributes", 0x44, b"job-state")
-            # Supplying the actual owner protects against a CUPS job ID being reused.
-            job.groups[0].attributes.append(Attribute(0x44, b"", b"job-originating-user-name"))
-            response = await client.post(self.cups_url, content=job.encode(), timeout=3,
-                                         headers={"Content-Type": "application/ipp"})
-            response.raise_for_status()
-            current = parse(response.content, allow_document=False)
+            message = request(0x0009, self.cups_url.replace("http://", "ipp://", 1))
+            message.replace(b"job-id", 0x21, struct.pack("!i", job_id))
+            message.replace(b"requesting-user-name", 0x42, owner.encode())
+            message.replace(b"requested-attributes", 0x44, b"job-state")
+            message.groups[0].attributes.append(Attribute(0x44, b"", b"job-originating-user-name"))
+            current = await self._query(client, message)
+            if self.jobs.get(job_id) is not job:
+                # A concurrent request may have completed the same viewing session.
+                view = self.view
+                if view and view.completed and view.job is job:
+                    return await self._completed_view_since(client, view)
+                continue
             if current.code == 0x0406:
-                if self.jobs.get(job_id) == grant:
-                    self.jobs.pop(job_id, None)
+                del self.jobs[job_id]
                 continue
             if current.code >= 0x0400 or current.values(b"job-originating-user-name", 2) != [owner.encode()]:
                 continue
             states = current.values(b"job-state", 2)
             if len(states) != 1 or len(states[0]) != 4:
                 continue
-            if self.jobs.get(job_id) != grant:
-                continue
             state = struct.unpack("!i", states[0])[0]
             if 3 <= state <= 6:
-                return grant[4]
+                if self.latest_job == job_id:
+                    self.view = CameraView(job, time.monotonic() + VIEW_IDLE_SECONDS)
+                return job.ready_at
             if state in (7, 8, 9):
                 del self.jobs[job_id]
+                view = self.view
+                recently_viewed = view and view.job is job and view.expires > time.monotonic()
+                just_submitted = time.monotonic() - job.ready_at < 5
+                if state == 9 and self.latest_job == job_id and (recently_viewed or just_submitted):
+                    view = CameraView(job, time.monotonic() + VIEW_IDLE_SECONDS, completed=True)
+                    self.view = view
+                    return await self._completed_view_since(client, view)
         return None

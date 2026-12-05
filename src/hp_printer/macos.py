@@ -128,16 +128,6 @@ def _start_agent():
     directory = app_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
-    if not getattr(sys, "frozen", False):
-        raise RuntimeError("请从 DMG 中打开 ICTHub Printer 安装程序。")
-    source = Path(sys.executable).resolve()
-    if source != BACKEND.resolve():
-        temporary = BACKEND.with_suffix(".new")
-        shutil.copy2(source, temporary)
-        temporary.chmod(0o755)
-        os.replace(temporary, BACKEND)
-    if _run([str(BACKEND), "--prepare-keychain"], timeout=180).returncode:
-        raise AuthError("请在安装时允许打印后台访问登录钥匙串。")
     AGENT_DIR.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         PLIST.unlink()
@@ -160,7 +150,7 @@ def _start_agent():
     while time.monotonic() < deadline:
         try:
             response = httpx.get(f"http://127.0.0.1:{LOCAL_PORT}/health", timeout=0.5, trust_env=False)
-            if response.status_code == 200 and response.json().get("service") == "icthub-printer-agent":
+            if response.status_code == 200 and response.json().get("version") == __version__:
                 return
         except (httpx.HTTPError, ValueError):
             pass
@@ -202,14 +192,14 @@ def _start_monitor(source: Path):
         raise RuntimeError("无法启动打印监看后台，请在本机图形会话中重新安装。")
 
 
-def _install():
+def _install(monitor_source):
     route = _authorize()
     _start_agent()
     uri = LOCAL_URL.replace("http://", "ipp://", 1)
     _admin_lpadmin([
         "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
     ])
-    _start_monitor(Path(sys.executable).resolve().with_name(MONITOR.name))
+    _start_monitor(monitor_source)
     return {"stage": "installed", "route": route}
 
 
@@ -224,7 +214,8 @@ def _uninstall():
     _stop_agent()
     _stop_monitor()
     MONITOR.unlink(missing_ok=True)
-    (app_dir() / "monitor.key").unlink(missing_ok=True)
+    for name in ("monitor.key", "campus-device.key", "campus-device.json"):
+        (app_dir() / name).unlink(missing_ok=True)
     delete()
     return {"stage": "uninstalled"}
 
@@ -236,11 +227,33 @@ def _agent():
     uvicorn.run(create_agent(job_camera=True), host="127.0.0.1", port=LOCAL_PORT, log_level="warning", access_log=False)
 
 
+def _run_from_installed_backend(command, source):
+    # Authorize and run from the same location so Keychain recognizes the installer
+    # and the login agent as one program.
+    if command == "install" or not BACKEND.exists():
+        BACKEND.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = BACKEND.with_suffix(".new")
+        try:
+            shutil.copy2(source, temporary)
+            temporary.chmod(0o755)
+            os.replace(temporary, BACKEND)
+        finally:
+            temporary.unlink(missing_ok=True)
+    arguments = [str(BACKEND), command]
+    if command == "install":
+        arguments.extend(["--monitor-source", str(source.with_name(MONITOR.name))])
+    result = _run(arguments, timeout=900)
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError("无法打开本机打印后台。")
+    print(result.stdout.strip())
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("command", nargs="?", choices=("status", "install", "login", "uninstall"))
     parser.add_argument("--agent", action="store_true")
     parser.add_argument("--prepare-keychain", action="store_true")
+    parser.add_argument("--monitor-source", type=Path)
     args = parser.parse_args()
     if args.prepare_keychain:
         try:
@@ -252,10 +265,15 @@ def main():
         _agent()
         return
     try:
+        source = Path(sys.executable).resolve()
+        if (getattr(sys, "frozen", False) and args.command in ("install", "login", "uninstall")
+                and source != BACKEND.resolve()):
+            _run_from_installed_backend(args.command, source)
+            return
         if args.command == "status":
             result = _status()
         elif args.command == "install":
-            result = _install()
+            result = _install(args.monitor_source or source.with_name(MONITOR.name))
         elif args.command == "login":
             result = _login()
         elif args.command == "uninstall":

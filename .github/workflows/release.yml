@@ -40,6 +40,10 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.9.17"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: macos/campus-relay/go.mod
+          cache-dependency-path: macos/campus-relay/go.sum
       - name: Build DMG
         run: bash scripts/build-macos.sh
       - name: Upload build artifact

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import sqlite3
@@ -25,6 +26,7 @@ from .camera_access import (
     CameraAccess,
     monitor_key,
 )
+from .campus_peer import CAMPUS_PATH, CAMPUS_SOCKET, enroll_peer, valid_key
 from .config import GatewayConfig
 from .ipp import (
     CREATE_OPERATIONS,
@@ -112,6 +114,33 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         claims = identity(req)
         return {"authorized": True, "username": claims.get("preferred_username", ""), "emailVerified": True}
 
+    @app.post(CAMPUS_PATH)
+    async def campus_peer(req: Request):
+        if not config.campus_enrollment:
+            raise HTTPException(404)
+        claims = await asyncio.to_thread(identity, req)
+        data = bytearray()
+        async for chunk in req.stream():
+            if len(data) + len(chunk) > 128:
+                raise HTTPException(413)
+            data.extend(chunk)
+        try:
+            key = json.loads(data)["public_key"]
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(400, "WireGuard public key required") from None
+        if not valid_key(key):
+            raise HTTPException(400, "Invalid WireGuard public key")
+        try:
+            result = await asyncio.wait_for(
+                enroll_peer(CAMPUS_SOCKET, owner_key(claims), key), timeout=8,
+            )
+        except (OSError, TimeoutError, ValueError):
+            raise HTTPException(503, "Campus enrollment temporarily unavailable") from None
+        if result["status"] != 200:
+            raise HTTPException(result["status"], "Campus enrollment did not complete")
+        return Response(json.dumps({key: result[key] for key in ("peer_key", "endpoint", "address")}),
+                        media_type="application/json", headers=PRIVATE_FRAME)
+
     @app.get(CAMERA_FRAME_PATH)
     async def job_camera(req: Request):
         if not config.job_camera:
@@ -121,7 +150,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         owner = owner_key(claims)
         device = monitor_key(req.headers)
         try:
-            if await camera_access.active_job_since(client, owner, device) is None:
+            since = await camera_access.view_since(client, owner, device)
+            if since is None:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
             camera_access.authorize_device(owner, device, claims.get("exp"))
             async with client.stream("GET", LOCAL_CAMERA_FRAME, timeout=3) as frame:
@@ -133,6 +163,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                         return Response(status_code=502, headers=PRIVATE_FRAME)
                     data.extend(chunk)
                 captured_at = frame.headers.get(FRAME_TIME_HEADER, "")
+            if await camera_access.view_since(client, owner, device) != since:
+                return Response(status_code=403, headers=PRIVATE_FRAME)
             headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
             return Response(bytes(data), media_type="image/jpeg", headers=headers)
         except (httpx.HTTPError, IPPError):
@@ -149,7 +181,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             return Response(status_code=401, headers=PRIVATE_FRAME)
         client = req.app.state.http
         try:
-            since = await camera_access.active_job_since(client, owner, device)
+            since = await camera_access.view_since(client, owner, device)
             if since is None:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
             params = {"limit": limit, "since": since}
@@ -165,7 +197,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                     if len(data) + len(chunk) > MAX_BATCH_BYTES:
                         return Response(status_code=502, headers=PRIVATE_FRAME)
                     data.extend(chunk)
-            if camera_access.device_owner(device) != owner or await camera_access.active_job_since(client, owner, device) != since:
+            if camera_access.device_owner(device) != owner or await camera_access.view_since(client, owner, device) != since:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
             return Response(bytes(data), media_type="application/octet-stream", headers=PRIVATE_FRAME)
         except (httpx.HTTPError, IPPError):

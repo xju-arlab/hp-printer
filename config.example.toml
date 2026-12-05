@@ -8,3 +8,4 @@ client_id = "icthub-hp-printer-windows"
 required_group = "hp-printer-users"
 max_request_bytes = 83886080
 job_camera = false
+campus_enrollment = false

@@ -1,5 +1,6 @@
 import AppKit
 import ICTHubCUPS
+import OSLog
 import SwiftUI
 
 struct MonitorJob: Identifiable, Equatable {
@@ -93,6 +94,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     @Published private(set) var telemetry: MonitorTelemetry?
 
     let camera = MonitorCamera()
+    private let log = Logger(subsystem: "top.icthub.printer", category: "monitor")
     private let started = Int(Date().timeIntervalSince1970)
     private var dismissed: Set<MonitorJob.Key> = []
     private var presented: Set<MonitorJob.Key> = []
@@ -143,6 +145,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             ($0.id.created, $0.id.number) < ($1.id.created, $1.id.number)
         }
         guard ordered != jobs else { return }
+        let priorJob = job
         jobs = ordered
         resizePanel()
         if selected == nil, let nextJob { focus(nextJob) }
@@ -150,16 +153,21 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         if job.outstanding {
             advanceTask?.cancel()
             advanceTask = nil
-            if !camera.active { startCamera(for: job.id) }
         } else {
-            camera.stop(clear: false)
+            if priorJob?.id == job.id && priorJob?.state != job.state {
+                log.notice("Task \(job.id.number, privacy: .public) reached state \(job.state, privacy: .public)")
+            }
             reveal(job.id)
             scheduleAdvance(after: job.id)
         }
     }
 
-    private func startCamera(for id: MonitorJob.Key) {
-        camera.start { [weak self] in self?.reveal(id) }
+    private func startCamera() {
+        camera.start { [weak self] in
+            guard let self, let selected = self.selected else { return }
+            self.log.notice("First frame ready for task \(selected.number, privacy: .public)")
+            self.reveal(selected)
+        }
     }
 
     private func focus(_ job: MonitorJob) {
@@ -167,16 +175,16 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         advanceTask = nil
         revealTask?.cancel()
         revealTask = nil
-        camera.stop()
         presented.insert(job.id)
         selected = job.id
+        log.notice("Selected task \(job.id.number, privacy: .public)")
+        if job.outstanding || job.state == 9 { startCamera() }
         if job.outstanding {
-            startCamera(for: job.id)
             if panel?.isVisible != true {
                 refreshTelemetry()
                 preparePanel()
                 revealTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(850))
+                    try? await Task.sleep(for: .milliseconds(1500))
                     guard !Task.isCancelled else { return }
                     self?.reveal(job.id)
                 }
@@ -211,6 +219,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     }
 
     func close() {
+        log.notice("Monitor closed")
         dismissed.formUnion(jobs.map(\.id))
         presented.removeAll(keepingCapacity: true)
         revealTask?.cancel()
@@ -267,6 +276,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             let usable = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: usable.maxX - panel.frame.width - 20, y: usable.minY + 20))
         }
+        log.notice("Monitor visible; frame ready: \(self.camera.frame != nil, privacy: .public)")
         panel.orderFrontRegardless()
     }
 

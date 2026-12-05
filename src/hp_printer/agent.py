@@ -4,7 +4,7 @@ import logging
 import os
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -26,6 +26,7 @@ from .camera_access import (
     PRIVATE_FRAME,
     monitor_key,
 )
+from .campus_client import CampusRelay
 from .config import CUPS_UUID, LAN_URL, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import (
@@ -111,38 +112,64 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
     semaphore = asyncio.Semaphore(2)
     status = {"route": "unknown", "loginRequired": False}
     camera_key = secrets.token_urlsafe(32) if job_camera else ""
-    lan_available = False
+    campus = CampusRelay(directory) if job_camera else None
+    lan_client = None
     lan_probed_at = float("-inf")
     lan_probe = asyncio.Lock()
 
-    def mark_lan(available):
-        nonlocal lan_available, lan_probed_at
-        lan_available = available
+    def mark_lan(client):
+        nonlocal lan_client, lan_probed_at
+        lan_client = client
         lan_probed_at = time.monotonic()
 
+    async def check_lan(client, timeout):
+        try:
+            probe = await client.get(LAN_GATEWAY_URL + "/health", timeout=timeout)
+            result = probe.json()
+            if probe.status_code == 200 and result.get("service") == "hp-printer" and result.get("jobCamera") is True:
+                return client
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+        return None
+
     async def use_lan(client):
-        if not job_camera or routing.remote_only():
-            return False
+        if campus is None or routing.remote_only():
+            return None
         async with lan_probe:
-            if time.monotonic() - lan_probed_at >= (10 if lan_available else 5):
-                try:
-                    probe = await client.get(LAN_GATEWAY_URL + "/health", timeout=1.2)
-                    result = probe.json()
-                    mark_lan(probe.status_code == 200 and result.get("service") == "hp-printer"
-                             and result.get("jobCamera") is True)
-                except (httpx.HTTPError, ValueError, AttributeError):
-                    mark_lan(False)
-        return lan_available
+            if lan_client is not None and (lan_client.is_closed or time.monotonic() - lan_probed_at >= 10):
+                mark_lan(None)
+                return await probe_lan(client)
+            if lan_client is None and time.monotonic() - lan_probed_at >= 4:
+                return await probe_lan(client)
+        return lan_client
+
+    async def probe_lan(client):
+        candidates = [asyncio.create_task(check_lan(client, 0.65))]
+        if campus.http is not None:
+            candidates.append(asyncio.create_task(check_lan(campus.http, 2.5)))
+        try:
+            for finished in asyncio.as_completed(candidates):
+                active = await finished
+                if active is not None:
+                    mark_lan(active)
+                    return active
+            mark_lan(None)
+            return None
+        finally:
+            for candidate in candidates:
+                candidate.cancel()
+            await asyncio.gather(*candidates, return_exceptions=True)
 
     async def gateway_request(client, method, path, **kwargs):
-        if await use_lan(client):
+        direct = await use_lan(client)
+        if direct is not None:
             try:
-                return "lan", await client.request(method, LAN_GATEWAY_URL + path, **kwargs)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                return "lan", await direct.request(method, LAN_GATEWAY_URL + path, **kwargs)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError):
                 # The upstream did not receive this request.
-                mark_lan(False)
+                mark_lan(None)
             except httpx.TransportError:
-                mark_lan(False)
+                mark_lan(None)
                 if method != "GET":
                     raise  # A print may already have been submitted.
         return "remote", await client.request(method, PUBLIC_URL + path, **kwargs)
@@ -162,7 +189,14 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(180, connect=10),
                                      mounts=mounts, follow_redirects=False) as client:
             app.state.http = client
-            yield
+            enrollment = asyncio.create_task(campus.run(client, credentials.access_token)) if campus else None
+            try:
+                yield
+            finally:
+                if enrollment is not None:
+                    enrollment.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await enrollment
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -217,12 +251,13 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         if not monitor_authorized(req):
             return Response(status_code=403, headers=PRIVATE_FRAME)
         client = req.app.state.http
-        if await use_lan(client):
+        direct = await use_lan(client)
+        if direct is not None:
             params = {"limit": limit}
             if after is not None:
                 params["after"] = after
             try:
-                reply = await client.get(LAN_GATEWAY_URL + CAMERA_BATCH_PATH, params=params, timeout=5,
+                reply = await direct.get(LAN_GATEWAY_URL + CAMERA_BATCH_PATH, params=params, timeout=5,
                                          headers={MONITOR_HEADER: camera_key})
                 if reply.status_code == 200 and (
                     reply.headers.get("Content-Type") != "application/octet-stream"
@@ -232,7 +267,7 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 return Response(reply.content, status_code=reply.status_code,
                                 media_type=reply.headers.get("Content-Type"), headers=PRIVATE_FRAME)
             except httpx.TransportError:
-                mark_lan(False)
+                mark_lan(None)
         # Let the native Mac client retain its direct HTTP/2 public connection.
         return Response(status_code=204, headers={**PRIVATE_FRAME, "X-ICTHub-Camera-Route": "public"})
 

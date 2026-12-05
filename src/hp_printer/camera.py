@@ -37,7 +37,7 @@ PRIVATE = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-or
 
 
 class OnDemandCapture:
-    def __init__(self, command, *, prepare=None, idle_seconds=5):
+    def __init__(self, command, *, prepare=None, idle_seconds=3):
         self.command = command
         self.prepare = prepare
         self.idle_seconds = idle_seconds
@@ -124,12 +124,15 @@ class OnDemandCapture:
             await self.process.wait()
 
     async def stop_when_idle(self):
+        delay = self.idle_seconds
         try:
             while True:
-                await asyncio.sleep(1)
+                await asyncio.sleep(delay)
                 async with self.lock:
-                    if time.monotonic() - self.last_request >= self.idle_seconds:
+                    remaining = self.idle_seconds - (time.monotonic() - self.last_request)
+                    if remaining <= 0:
                         await self.stop()
+                    delay = max(0.01, remaining) if remaining > 0 else self.idle_seconds
         finally:
             await self.stop()
 
