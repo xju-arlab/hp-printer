@@ -67,6 +67,11 @@
         <StackPanel x:Name="PasswordPanel" Visibility="Collapsed" Margin="0,0,0,18">
           <Label Content="密码" Target="{Binding ElementName=Password}" Padding="0,0,0,7"/>
           <PasswordBox x:Name="Password" MaxLength="4096" AutomationProperties.Name="密码"/>
+          <TextBlock x:Name="RegistrationPasswordHint" Text="至少 8 位，包含字母和数字" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,6,0,0" Visibility="Collapsed"/>
+        </StackPanel>
+        <StackPanel x:Name="PasswordRepeatPanel" Visibility="Collapsed" Margin="0,0,0,18">
+          <Label Content="确认密码" Target="{Binding ElementName=PasswordRepeat}" Padding="0,0,0,7"/>
+          <PasswordBox x:Name="PasswordRepeat" MaxLength="4096" AutomationProperties.Name="确认密码"/>
         </StackPanel>
         <StackPanel x:Name="EmailCodePanel" Visibility="Collapsed" Margin="0,0,0,18">
           <Label Content="邮箱验证码" Target="{Binding ElementName=EmailCode}" Padding="0,0,0,7"/>

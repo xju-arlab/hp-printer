@@ -26,9 +26,12 @@ public partial class MainWindow : Window
             StartTelemetry();
             if (command == "status") await ShowStatus();
             else if (command == "uninstall") ShowUninstall();
-            else if (loginOnly) await StartLogin();
+            else if (loginOnly || !HasSavedCredentials()) await StartLogin();
         };
     }
+
+    private static bool HasSavedCredentials() =>
+        File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICTHubPrinter", "credentials.dpapi"));
 
     private void Page(string next, string heading, string description, string primary)
     {
@@ -41,7 +44,7 @@ public partial class MainWindow : Window
         Secondary.Content = "返回";
         Secondary.Visibility = Visibility.Visible;
         UsernamePanel.Visibility = PasswordPanel.Visibility = CodePanel.Visibility = EmailCodePanel.Visibility = Visibility.Collapsed;
-        EmailPanel.Visibility = Visibility.Collapsed;
+        EmailPanel.Visibility = PasswordRepeatPanel.Visibility = RegistrationPasswordHint.Visibility = Visibility.Collapsed;
         RegisterButton.Visibility = ResendButton.Visibility = Visibility.Collapsed;
         UsernameLabel.Content = "账号或邮箱";
         Username.MaxLength = 254;
@@ -52,6 +55,7 @@ public partial class MainWindow : Window
     private void ClearLoginInputs()
     {
         Password.Clear();
+        PasswordRepeat.Clear();
         Code.Clear();
         EmailCode.Clear();
     }
@@ -68,8 +72,7 @@ public partial class MainWindow : Window
         Page("welcome", "安装打印机", "", "登录");
         Detail("算法实验室·惠普打印机");
         Secondary.Content = "关闭";
-        var credentials = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICTHubPrinter", "credentials.dpapi");
-        SavedLogin.Visibility = File.Exists(credentials) ? Visibility.Visible : Visibility.Collapsed;
+        SavedLogin.Visibility = HasSavedCredentials() ? Visibility.Visible : Visibility.Collapsed;
         RegisterButton.Visibility = Visibility.Visible;
     }
 
@@ -79,7 +82,7 @@ public partial class MainWindow : Window
         busy = true;
         changingInstallation = installation;
         Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = false;
-        Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = false;
+        Username.IsEnabled = Password.IsEnabled = PasswordRepeat.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = false;
         Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = false;
         ErrorText.Text = "";
         Progress.Visibility = Visibility.Visible;
@@ -90,7 +93,7 @@ public partial class MainWindow : Window
         {
             busy = changingInstallation = false;
             Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = true;
-            Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = true;
+            Username.IsEnabled = Password.IsEnabled = PasswordRepeat.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = true;
             Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = true;
             Progress.Visibility = Visibility.Collapsed;
             ProgressText.Text = "";
@@ -103,7 +106,9 @@ public partial class MainWindow : Window
         if (stage == "registration")
         {
             if (string.IsNullOrWhiteSpace(Username.Text)) Username.Focus();
-            else Email.Focus();
+            else if (string.IsNullOrWhiteSpace(Email.Text)) Email.Focus();
+            else if (Password.Password.Length == 0) Password.Focus();
+            else PasswordRepeat.Focus();
         }
         else if (stage == "email-code" || stage == "registration-code") EmailCode.Focus();
         else if (stage == "code") Code.Focus();
@@ -135,13 +140,15 @@ public partial class MainWindow : Window
                 );
                 UsernamePanel.Visibility = Visibility.Visible;
                 if (hasPassword) PasswordPanel.Visibility = Visibility.Visible;
+                if (HasSavedCredentials()) SavedLogin.Visibility = Visibility.Visible;
                 RegisterButton.Visibility = Visibility.Visible;
                 break;
             case "registration":
-                Page(next, "注册账号", "填写用户名和邮箱，通过邮箱验证码完成注册，无需设置密码。", "发送验证码");
+                Page(next, "注册账号", "填写用户名、邮箱与密码，并通过 6 位邮箱验证码完成注册。", "发送验证码");
                 UsernameLabel.Content = "用户名";
                 Username.MaxLength = 32;
-                UsernamePanel.Visibility = EmailPanel.Visibility = Visibility.Visible;
+                UsernamePanel.Visibility = EmailPanel.Visibility = PasswordPanel.Visibility = PasswordRepeatPanel.Visibility = Visibility.Visible;
+                RegistrationPasswordHint.Visibility = Visibility.Visible;
                 break;
             case "registration-code":
                 var regEmail = Text(result, "email");
@@ -209,10 +216,13 @@ public partial class MainWindow : Window
             case "registration":
                 if (string.IsNullOrWhiteSpace(Username.Text)) { ErrorText.Text = "请输入用户名。"; return; }
                 if (string.IsNullOrWhiteSpace(Email.Text)) { ErrorText.Text = "请输入邮箱。"; return; }
+                if (Password.Password.Length == 0) { ErrorText.Text = "请输入密码。"; return; }
+                if (PasswordRepeat.Password != Password.Password) { ErrorText.Text = "两次密码不一致。"; return; }
                 EmailCode.Clear();
                 await Execute(async () => ShowChallenge(await Send("submit-registration", new
                 {
                     username = Username.Text, email = Email.Text,
+                    password = Password.Password, password_repeat = PasswordRepeat.Password,
                 })));
                 break;
             case "registration-code":

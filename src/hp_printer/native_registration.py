@@ -1,4 +1,4 @@
-"""Native client for the passwordless email-OTP Authentik enrollment flow."""
+"""Native client for the password + email-OTP Authentik enrollment flow."""
 
 import re
 import time
@@ -12,7 +12,7 @@ from .native_auth import CSRF_HEADER, ORIGIN
 REGISTRATION_URL = ORIGIN + "/if/flow/icthub-public-registration/"
 EXECUTOR_URL = ORIGIN + "/api/v3/flows/executor/icthub-public-registration/?query="
 PENDING_FIELD = "attributes.icthub_pending_verification"
-FIELDS = {"username": "username", "email": "email"}
+FIELDS = {"username": "username", "email": "email", "password": "password", "password_repeat": "password"}
 
 
 class NativeRegistration:
@@ -96,6 +96,10 @@ class NativeRegistration:
             return "请检查用户名格式，或换一个用户名。"
         if "email" in errors:
             return "请检查邮箱信息；已有账号可直接登录。"
+        if "password_repeat" in errors:
+            return "两次密码不一致，请重新确认。"
+        if "password" in errors:
+            return "密码未通过验证，请使用至少 8 位、包含字母和数字的密码。"
         return "注册信息未通过验证，请检查后重试；已有账号可直接登录。"
 
     def post(self, body, *, resent=False):
@@ -110,17 +114,30 @@ class NativeRegistration:
         self.check_deadline()
         username = str(values.get("username", "")).strip()
         email = str(values.get("email", "")).strip()
+        password = str(values.get("password", ""))
+        repeat = str(values.get("password_repeat", ""))
         if (not 3 <= len(username) <= 32 or not username[0].isalnum()
                 or not all(character.isalnum() or character in "._-" for character in username)):
             raise AuthError("用户名需为 3–32 位，以字母或数字开头，可包含点、下划线和短横线。")
         if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
             raise AuthError("请输入有效的邮箱。")
+        if (not 8 <= len(password) <= 4096 or not any(character.isalpha() for character in password)
+                or not any(character.isdigit() for character in password)):
+            raise AuthError("密码至少 8 位，需包含字母和数字。")
+        if repeat != password:
+            raise AuthError("两次密码不一致，请重新确认。")
         self.email = email.casefold()
         # Recover from a lost POST response before creating anything again.
         current = self.read(self.client.get(EXECUTOR_URL))
         if current["stage"] in ("registration-code", "registration-complete"):
             return current
-        body = {"component": "ak-stage-prompt", "username": username, "email": email}
+        body = {
+            "component": "ak-stage-prompt",
+            "username": username,
+            "email": email,
+            "password": password,
+            "password_repeat": repeat,
+        }
         if self.has_pending_field:
             body[PENDING_FIELD] = "true"
         return self.post(body)

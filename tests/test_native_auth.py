@@ -225,7 +225,7 @@ def test_registration_posts_same_authentik_header(has_cookie):
         registration.close()
 
 
-def test_passwordless_registration_submit_resend_and_verify():
+def test_password_and_email_otp_registration_submit_resend_and_verify():
     registration = NativeRegistration()
     registration.client.close()
     prompt_challenge = {
@@ -233,6 +233,8 @@ def test_passwordless_registration_submit_resend_and_verify():
         "fields": [
             {"field_key": "username", "type": "username"},
             {"field_key": "email", "type": "email"},
+            {"field_key": "password", "type": "password"},
+            {"field_key": "password_repeat", "type": "password"},
             {"field_key": "attributes.icthub_pending_verification", "type": "hidden"},
         ],
     }
@@ -251,7 +253,8 @@ def test_passwordless_registration_submit_resend_and_verify():
         body = json.loads(request.content)
         posts.append(body)
         if body["component"] == "ak-stage-prompt":
-            assert "password" not in body and "password_repeat" not in body
+            assert body["password"] == "LabPass2026"
+            assert body["password_repeat"] == "LabPass2026"
             assert body["attributes.icthub_pending_verification"] == "true"
             return httpx.Response(200, json=otp_challenge)
         if "email" in body and "code" not in body:
@@ -264,7 +267,19 @@ def test_passwordless_registration_submit_resend_and_verify():
     registration.client = httpx.Client(transport=httpx.MockTransport(handle))
     try:
         assert registration.start() == {"stage": "registration", "message": ""}
-        assert registration.submit({"username": "alice2026", "email": "Alice@example.test"}) == {
+        with pytest.raises(AuthError, match="密码至少 8 位"):
+            registration.submit({
+                "username": "alice2026",
+                "email": "Alice@example.test",
+                "password": "short",
+                "password_repeat": "short",
+            })
+        assert registration.submit({
+            "username": "alice2026",
+            "email": "Alice@example.test",
+            "password": "LabPass2026",
+            "password_repeat": "LabPass2026",
+        }) == {
             "stage": "registration-code",
             "email": "al***@example.test",
             "message": "",
@@ -284,6 +299,46 @@ def test_passwordless_registration_submit_resend_and_verify():
         assert len(posts) == 4
     finally:
         registration.close()
+
+
+def test_native_login_reuses_authenticated_cookies_without_extra_hops(monkeypatch):
+    source_cookies = httpx.Cookies()
+    source_cookies.set("authentik_session", "live-session", domain="auth.icthub.top", path="/")
+    source_cookies.set("other_site", "ignored", domain="evil.example", path="/")
+    session = NativeLogin(cookies=source_cookies)
+    assert session.client.cookies.get("authentik_session", domain="auth.icthub.top") == "live-session"
+    assert session.client.cookies.get("other_site", domain="evil.example") is None
+    session.client.close()
+
+    callback = session.callback + "?" + urlencode({"code": "direct-code", "state": session.state})
+
+    def handle(request):
+        if str(request.url).endswith(".well-known/openid-configuration"):
+            return httpx.Response(200, json={
+                "issuer": "https://auth.icthub.top/application/o/hp-printer/",
+                "authorization_endpoint": ORIGIN + "/application/o/authorize/",
+                "token_endpoint": ORIGIN + "/application/o/token/",
+            })
+        if "/application/o/authorize/" in str(request.url):
+            assert "authentik_session=live-session" in request.headers.get("Cookie", "")
+            return httpx.Response(302, headers={"Location": callback})
+        return httpx.Response(200, json={
+            "id_token": "direct-id",
+            "access_token": "direct-access",
+            "refresh_token": "direct-refresh",
+        })
+
+    class Verifier:
+        def verify(self, token, **kwargs):
+            return {"sub": "registered-user"}
+
+    monkeypatch.setattr("hp_printer.native_auth.TokenVerifier", Verifier)
+    session.client = httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=False)
+    session.client.cookies.set("authentik_session", "live-session", domain="auth.icthub.top", path="/")
+    try:
+        assert session.start() == {"stage": "authenticated"}
+    finally:
+        session.close()
 
 
 def test_consent_descriptions_are_localized_and_unknown_permissions_remain_visible(login):

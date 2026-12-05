@@ -30,11 +30,15 @@ CONSENT_PERMISSIONS = {
 
 
 class NativeLogin:
-    def __init__(self):
+    def __init__(self, *, cookies=None):
         self.client = httpx.Client(
             timeout=30, trust_env=False, follow_redirects=False,
             headers={"User-Agent": f"ICTHubPrinter/{__version__}", "Accept": "application/json"},
         )
+        if cookies is not None:
+            for cookie in cookies.jar:
+                if (cookie.domain or "").lstrip(".") == "auth.icthub.top":
+                    self.client.cookies.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path)
         self.state, self.nonce, self.verifier = (secrets.token_urlsafe(40) for _ in range(3))
         self.callback = f"http://127.0.0.1:{CALLBACK_PORT}/callback"
         self.deadline = time.monotonic() + 600
