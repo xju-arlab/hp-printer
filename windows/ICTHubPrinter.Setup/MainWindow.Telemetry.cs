@@ -73,8 +73,14 @@ public partial class MainWindow
                 {
                     int? level = supply.TryGetProperty("levelPercent", out var value) && value.ValueKind == JsonValueKind.Number
                         && value.TryGetInt32(out var number) && number is >= 0 and <= 100 ? number : null;
-                    rows.Add(new SupplyRow(Text(supply, "name"), level is null ? "—" : $"{level}%",
-                        level.GetValueOrDefault() * 1.83, UiBrush(Flag(supply, "low") ? "Error" : "Muted"), Flag(supply, "low")));
+                    var isLow = Flag(supply, "low");
+                    var apiLabel = Text(supply, "levelLabel");
+                    var label = !string.IsNullOrWhiteSpace(apiLabel)
+                        ? apiLabel
+                        : level is null ? "—" : level == 0 ? "余量极低" : $"{level}%";
+                    var barWidth = level is > 0 ? Math.Max(level.Value * 1.83, 8) : (level == 0 && isLow ? 8 : 0);
+                    rows.Add(new SupplyRow(Text(supply, "name"), label,
+                        barWidth, UiBrush(isLow ? "Error" : "Muted"), isLow));
                 }
             }
             SupplyList.ItemsSource = rows.Count == 0 ? EmptySupplies() : rows.OrderBy(r => r.Name == "黑色墨盒" ? 0 : 1).ToArray();

@@ -140,7 +140,10 @@ struct MonitorTelemetry: Decodable {
         let type: String?
         let color: String?
         let levelPercent: Int?
+        let levelLabel: String?
         let low: Bool?
+        let veryLow: Bool?
+        let channels: [String: Int]?
         var id: String { "\(name)-\(color ?? "")" }
     }
 
@@ -149,6 +152,7 @@ struct MonitorTelemetry: Decodable {
     let stateLabel: String
     let paperLabel: String
     let supplies: [Supply]
+    let suppliesApproximate: Bool?
     let checkedAt: Date
 
     static func read() async -> Self? {
@@ -164,7 +168,12 @@ struct MonitorTelemetry: Decodable {
     }
 
     var current: Bool { online && !stale }
-    var ink: [Supply] { current ? supplies.filter { $0.type == "ink-cartridge" } : [] }
+    var ink: [Supply] {
+        guard current else { return [] }
+        return supplies
+            .filter { $0.type == "ink-cartridge" }
+            .sorted { ($0.color == "#000000" ? 0 : 1) < ($1.color == "#000000" ? 0 : 1) }
+    }
 }
 
 @MainActor

@@ -31,6 +31,9 @@ struct PrintMonitorView: View {
     private var mint: Color { dark ? Color(red: 0.41, green: 0.85, blue: 0.68) : Color(red: 0.05, green: 0.45, blue: 0.29) }
     private var amber: Color { dark ? Color(red: 1.0, green: 0.73, blue: 0.37) : Color(red: 0.53, green: 0.32, blue: 0.03) }
     private var inkBlack: Color { dark ? .white.opacity(0.75) : Color(red: 0.23, green: 0.28, blue: 0.34) }
+    private var inkCyan: Color { dark ? Color(red: 0.22, green: 0.80, blue: 0.96) : Color(red: 0.02, green: 0.56, blue: 0.72) }
+    private var inkMagenta: Color { dark ? Color(red: 0.96, green: 0.44, blue: 0.71) : Color(red: 0.78, green: 0.14, blue: 0.45) }
+    private var inkYellow: Color { dark ? Color(red: 0.98, green: 0.80, blue: 0.24) : Color(red: 0.76, green: 0.54, blue: 0.02) }
 
     var body: some View {
         let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil,
@@ -217,8 +220,10 @@ struct PrintMonitorView: View {
                 Text("墨盒状态暂不可读").font(.system(size: 11)).foregroundStyle(secondary)
                     .frame(height: 25, alignment: .leading)
             } else {
-                HStack(spacing: 15) {
-                    ForEach(ink.prefix(2)) { supply in inkGauge(supply) }
+                HStack(spacing: 14) {
+                    ForEach(ink.prefix(2)) { supply in
+                        inkGauge(supply, approximate: telemetry?.suppliesApproximate ?? true)
+                    }
                 }
             }
         }
@@ -227,26 +232,70 @@ struct PrintMonitorView: View {
         .background(surface, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func inkGauge(_ supply: MonitorTelemetry.Supply) -> some View {
+    private func inkGauge(_ supply: MonitorTelemetry.Supply, approximate: Bool) -> some View {
         let level = supply.levelPercent.flatMap { (0...100).contains($0) ? $0 : nil }
-        let tint = supply.low == true ? amber : supply.color == "#000000" ? inkBlack : accent
+        let isLow = supply.low == true
+        let tint = isLow ? amber : supply.color == "#000000" ? inkBlack : accent
+        let cmy: (Int, Int, Int)? = {
+            guard let ch = supply.channels,
+                  let c = ch["C"], let m = ch["M"], let y = ch["Y"],
+                  (0...100).contains(c), (0...100).contains(m), (0...100).contains(y) else { return nil }
+            return (c, m, y)
+        }()
+        let readout: String = {
+            if let (c, m, y) = cmy {
+                if c == 0 && m == 0 && y == 0 { return "余量极低" }
+                return "青\(c) 红\(m) 黄\(y)"
+            }
+            guard let level else { return "—" }
+            if level == 0 { return "余量极低" }
+            return approximate ? "约 \(level)%" : "\(level)%"
+        }()
+        let tooltip: String = {
+            if let (c, m, y) = cmy {
+                return "\(supply.name)：青 \(c)% · 品红 \(m)% · 黄 \(y)%"
+            }
+            if let label = supply.levelLabel, !label.isEmpty {
+                return "\(supply.name)：\(label)"
+            }
+            return "\(supply.name)：\(readout)"
+        }()
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text(supply.name).foregroundStyle(secondary).lineLimit(1)
-                if supply.low == true { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(amber) }
+                if isLow { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(amber) }
                 Spacer(minLength: 2)
-                Text(level.map { "约 \($0)%" } ?? "—").monospacedDigit().foregroundStyle(tint)
+                Text(readout).monospacedDigit().foregroundStyle(tint).lineLimit(1).minimumScaleFactor(0.85)
             }
             .font(.system(size: 10, weight: .medium))
-            GeometryReader { space in
-                Capsule().fill(.primary.opacity(0.10)).overlay(alignment: .leading) {
-                    Capsule().fill(tint).frame(width: space.size.width * CGFloat(level ?? 0) / 100)
+            if let (c, m, y) = cmy {
+                HStack(spacing: 3) {
+                    channelBar(level: c, color: c <= 5 ? amber : inkCyan)
+                    channelBar(level: m, color: m <= 5 ? amber : inkMagenta)
+                    channelBar(level: y, color: y <= 5 ? amber : inkYellow)
+                }
+                .frame(height: 4)
+            } else {
+                channelBar(level: level ?? 0, color: tint, showMinimalWhenZero: level == 0 && isLow)
+                    .frame(height: 4)
+            }
+        }
+        .help(tooltip)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(tooltip)
+        .accessibilityHint(isLow ? "墨量偏低，建议及时更换" : "")
+    }
+
+    private func channelBar(level: Int, color: Color, showMinimalWhenZero: Bool = false) -> some View {
+        let clamped = max(0, min(100, level))
+        return GeometryReader { space in
+            let ratio: CGFloat = clamped > 0 ? max(CGFloat(clamped) / 100, 0.08) : (showMinimalWhenZero ? 0.08 : 0)
+            Capsule().fill(.primary.opacity(0.10)).overlay(alignment: .leading) {
+                if ratio > 0 {
+                    Capsule().fill(color).frame(width: max(4, space.size.width * ratio))
                 }
             }
-            .frame(height: 3)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(supply.low == true ? "墨量偏低" : "")
     }
 
     private func jobName(_ job: MonitorJob, prominent: Bool = false) -> some View {

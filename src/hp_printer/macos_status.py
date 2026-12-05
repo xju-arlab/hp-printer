@@ -205,7 +205,15 @@ def summarize(queue, connection, device):
         route = "连接尚未确认"
     supplies = []
     if physical_fresh:
-        for supply in physical.get("supplies", []):
+        ordered = sorted(
+            physical.get("supplies", []),
+            key=lambda s: 0 if s.get("color") == "#000000" else 1,
+        )
+        for supply in ordered:
+            label = supply.get("levelLabel")
+            if isinstance(label, str) and label.strip():
+                supplies.append(f"{supply['name']} {label.strip()}")
+                continue
             percent = supply.get("levelPercent")
             if isinstance(percent, int) and 0 <= percent <= 100:
                 supplies.append(f"{supply['name']}约 {percent}%")

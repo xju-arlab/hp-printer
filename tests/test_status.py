@@ -103,11 +103,13 @@ def test_lan_device_url_polls_concurrently_during_printing():
             cmy, black = active["supplies"]
             assert cmy["levelPercent"] == 1
             assert cmy["low"] is True
+            assert cmy["veryLow"] is True
             assert cmy["channels"] == {"C": 1, "M": 35, "Y": 19}
-            assert "青1%" in cmy["levelLabel"]
+            assert cmy["levelLabel"] == "青1% · 红35% · 黄19%"
             assert black["levelPercent"] == 0
             assert black["low"] is True
-            assert black["levelLabel"] == "0%"
+            assert black["veryLow"] is True
+            assert black["levelLabel"] == "余量极低"
 
     asyncio.run(scenario())
 

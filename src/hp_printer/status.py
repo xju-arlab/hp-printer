@@ -118,22 +118,28 @@ def apply_cdm_supplies(supplies: list[dict], cdm: dict[str, dict]) -> tuple[list
             entry.update({
                 "levelPercent": pct,
                 "levelRaw": pct,
-                "levelLabel": f"{pct}%",
+                "levelLabel": "余量极低" if pct == 0 else f"{pct}%",
                 "low": pct <= low_limit,
+                "veryLow": pct <= 5,
             })
             applied = True
         elif entry.get("color") == "#00FFFF#FF00FF#FFFF00" and "CMY" in cdm:
             pct = cdm["CMY"]["levelPercent"]
             channels = cdm["CMY"].get("channels") or {}
             if all(ch in channels for ch in ("C", "M", "Y")):
-                label = f"{pct}%（青{channels['C']}%·红{channels['M']}%·黄{channels['Y']}%）"
+                c, m, y = channels["C"], channels["M"], channels["Y"]
+                if c == 0 and m == 0 and y == 0:
+                    label = "余量极低"
+                else:
+                    label = f"青{c}% · 红{m}% · 黄{y}%"
             else:
-                label = f"{pct}%"
+                label = "余量极低" if pct == 0 else f"{pct}%"
             entry.update({
                 "levelPercent": pct,
                 "levelRaw": pct,
                 "levelLabel": label,
                 "low": pct <= low_limit,
+                "veryLow": pct <= 5,
                 "channels": channels or None,
             })
             applied = True
