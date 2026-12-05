@@ -44,7 +44,7 @@ struct PrintMonitorView: View {
                 HStack(spacing: 7) {
                     Image(systemName: "video")
                     Text(controller.queuePaused && controller.job?.outstanding == true
-                         ? "恢复打印后开启直播" : camera.active ? camera.status : "暂无画面")
+                         ? "恢复打印后可查看画面" : camera.active ? camera.status : "暂无画面")
                         .lineLimit(1)
                 }
                 .font(.system(size: 11, weight: .medium))
