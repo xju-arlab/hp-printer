@@ -38,19 +38,40 @@ struct MonitorJob: Identifiable, Equatable {
         return "用时 \(seconds) 秒"
     }
 
-    static func readQueue() -> [MonitorJob]? {
+    private static let queueName = "icthub_hp_deskjet_4900"
+
+    private static func isQueuePaused() -> Bool {
+        guard let destination = cupsGetNamedDest(nil, queueName, nil) else { return false }
+        defer { cupsFreeDests(1, destination) }
+        let info = destination.pointee
+        guard let state = cupsGetOption("printer-state", info.num_options, info.options) else { return false }
+        return String(cString: state) == "5"
+    }
+
+    static func readQueue() -> (jobs: [MonitorJob], paused: Bool)? {
         var pointer: UnsafeMutablePointer<cups_job_t>?
-        let count = cupsGetJobs(&pointer, "icthub_hp_deskjet_4900", 1, CUPS_WHICHJOBS_ALL)
+        let count = cupsGetJobs(&pointer, queueName, 1, CUPS_WHICHJOBS_ALL)
         guard count >= 0, cupsLastError().rawValue < 0x0400 else { return nil }
-        guard let pointer else { return [] }
+        guard let pointer else { return ([], false) }
         defer { cupsFreeJobs(count, pointer) }
-        return UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
+        let jobs: [MonitorJob] = UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
             guard job.id > 0, job.creation_time > 0 else { return nil }
             let name = job.title.map { String(cString: $0) } ?? "未命名文档"
             return MonitorJob(id: Key(number: Int(job.id), created: Int(job.creation_time)),
                               name: name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
                               state: job.state.rawValue, completed: Int(job.completed_time))
         }
+        return (jobs, jobs.contains(where: \.outstanding) && isQueuePaused())
+    }
+
+    static func cancel(_ key: Key) -> String? {
+        guard let queue = readQueue() else { return "暂时无法读取打印队列" }
+        guard let job = queue.jobs.first(where: { $0.id == key }), job.outstanding else {
+            return "这项任务已结束"
+        }
+        let status = cupsCancelJob2(nil, queueName, Int32(key.number), 0)
+        if status.rawValue < 0x0400 { return nil }
+        return "取消失败，请在系统打印队列查看任务"
     }
 }
 
@@ -91,6 +112,9 @@ struct MonitorTelemetry: Decodable {
 final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var jobs: [MonitorJob] = []
     @Published private(set) var selected: MonitorJob.Key?
+    @Published private(set) var queuePaused = false
+    @Published private(set) var cancelling: Set<MonitorJob.Key> = []
+    @Published private(set) var cancellationMessage: String?
     @Published private(set) var telemetry: MonitorTelemetry?
 
     let camera = MonitorCamera()
@@ -131,11 +155,11 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             let current = await Task.detached(priority: .utility) { MonitorJob.readQueue() }.value
             guard let self else { return }
             self.readingJobs = false
-            if let current { self.updateJobs(current) }
+            if let current { self.updateJobs(current.jobs, paused: current.paused) }
         }
     }
 
-    func updateJobs(_ current: [MonitorJob]) {
+    func updateJobs(_ current: [MonitorJob], paused: Bool = false) {
         var byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
         for job in current where !dismissed.contains(job.id) &&
             (byID[job.id] != nil || job.id.created >= started || job.outstanding) {
@@ -144,15 +168,25 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         let ordered = byID.values.sorted {
             ($0.id.created, $0.id.number) < ($1.id.created, $1.id.number)
         }
-        guard ordered != jobs else { return }
+        guard ordered != jobs || paused != queuePaused else { return }
         let priorJob = job
+        queuePaused = paused
         jobs = ordered
         resizePanel()
-        if selected == nil, let nextJob { focus(nextJob) }
+        if selected == nil, let nextJob {
+            focus(nextJob)
+            return
+        }
         guard let job else { return }
         if job.outstanding {
             advanceTask?.cancel()
             advanceTask = nil
+            if queuePaused {
+                if camera.active { camera.stop() }
+                reveal(job.id)
+            } else if !camera.active {
+                waitForCamera(for: job.id)
+            }
         } else {
             if priorJob?.id == job.id && priorJob?.state != job.state {
                 log.notice("Task \(job.id.number, privacy: .public) reached state \(job.state, privacy: .public)")
@@ -178,20 +212,25 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         presented.insert(job.id)
         selected = job.id
         log.notice("Selected task \(job.id.number, privacy: .public)")
-        if job.outstanding || job.state == 9 { startCamera() }
-        if job.outstanding {
-            if panel?.isVisible != true {
-                refreshTelemetry()
-                preparePanel()
-                revealTask = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(7))
-                    guard !Task.isCancelled else { return }
-                    self?.reveal(job.id)
-                }
-            }
+        if job.outstanding && !queuePaused {
+            waitForCamera(for: job.id)
         } else {
+            if job.state == 9 { startCamera() }
+            if job.outstanding && camera.active { camera.stop() }
             reveal(job.id)
-            scheduleAdvance(after: job.id)
+            if !job.outstanding { scheduleAdvance(after: job.id) }
+        }
+    }
+
+    private func waitForCamera(for id: MonitorJob.Key) {
+        startCamera()
+        guard panel?.isVisible != true else { return }
+        refreshTelemetry()
+        preparePanel()
+        revealTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(7))
+            guard !Task.isCancelled else { return }
+            self?.reveal(id)
         }
     }
 
@@ -222,6 +261,23 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         focus(job)
     }
 
+    func cancel(_ id: MonitorJob.Key) {
+        guard jobs.contains(where: { $0.id == id && $0.outstanding }), !cancelling.contains(id) else { return }
+        cancelling.insert(id)
+        cancellationMessage = nil
+        resizePanel()
+        Task { [weak self] in
+            let error = await Task.detached(priority: .userInitiated) { MonitorJob.cancel(id) }.value
+            guard let self else { return }
+            self.cancelling.remove(id)
+            if self.jobs.contains(where: { $0.id == id }) {
+                self.cancellationMessage = error
+                self.resizePanel()
+                self.poll()
+            }
+        }
+    }
+
     func close() {
         log.notice("Monitor closed")
         dismissed.formUnion(jobs.map(\.id))
@@ -234,6 +290,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         panel?.orderOut(nil)
         jobs = []
         selected = nil
+        cancellationMessage = nil
         telemetryTask?.cancel()
         telemetryTask = nil
         lastTelemetryFetch = .distantPast
@@ -254,7 +311,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
-            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil)),
+            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: cancellationMessage != nil)),
                                       styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
             window.contentView = content
@@ -286,7 +343,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func resizePanel() {
         guard let panel else { return }
-        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil)
+        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: cancellationMessage != nil)
         if panel.frame.size != size {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
         }

@@ -93,7 +93,7 @@ final class MonitorCamera: ObservableObject {
             let started = ProcessInfo.processInfo.systemUptime
             let received = await receiveFrames(renewal: renewal)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let wait = frame == nil && renewal ? max(0.02, 0.22 - elapsed) :
+            let wait = frame == nil && renewal ? max(0.02, 0.14 - elapsed) :
                 received ? max(0.03, 0.75 - elapsed) : 0.8
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
@@ -138,7 +138,7 @@ final class MonitorCamera: ObservableObject {
         }
         guard !Task.isCancelled, Date().timeIntervalSince(lastSuccess) >= 2 else { return false }
         switch code {
-        case 401: status = "正在确认画面权限"
+        case 401: status = "等待任务送达"
         case 403: status = "等待任务画面"
         case 404: status = "网关尚未启用摄像头"
         case 503: status = "等待摄像头上线"

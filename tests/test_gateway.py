@@ -84,6 +84,8 @@ def test_camera_continues_after_completion_for_the_same_viewer(tmp_path, monkeyp
             return httpx.Response(200, content=b"camera jpeg",
                                   headers={"Content-Type": "image/jpeg", FRAME_TIME_HEADER: "123456"})
         if req.url.path == "/job-batch":
+            if req.url.params.get("limit") == "1":
+                return httpx.Response(204)
             batch_cursors.append((req.url.params.get("after"), req.url.params.get("limit"),
                                   float(req.url.params["since"])))
             if finish_during_batch:
@@ -228,9 +230,14 @@ def test_camera_warms_during_authorized_document_upload(tmp_path, overflow):
         print_headers = {**headers, "Content-Type": "application/ipp"}
         gateway_has_prefix = asyncio.Event()
         finish_upload = asyncio.Event()
+        private_warm_started = asyncio.Event()
         forwarded = []
 
         def backend(req):
+            if req.url.path == "/job-batch":
+                assert req.url.params.get("limit") == "1"
+                private_warm_started.set()
+                return httpx.Response(204)
             if req.url.path == "/job-frame":
                 return httpx.Response(200, content=b"camera jpeg",
                                       headers={"Content-Type": "image/jpeg"})
@@ -270,6 +277,7 @@ def test_camera_warms_during_authorized_document_upload(tmp_path, overflow):
             upload = asyncio.create_task(client.post("/ipp/print", headers=print_headers, content=document()))
             try:
                 await asyncio.wait_for(gateway_has_prefix.wait(), 2)
+                await asyncio.wait_for(private_warm_started.wait(), 2)
                 assert not forwarded
                 assert (await client.get(CAMERA_FRAME_PATH, headers=headers)).content == b"camera jpeg"
             finally:

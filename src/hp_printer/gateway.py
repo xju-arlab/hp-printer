@@ -74,6 +74,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     concurrency = asyncio.Semaphore(4)
     printer_status = PrinterStatus(config.cups_url)
     camera_access = CameraAccess(config.cups_url)
+    warming_tasks: set[asyncio.Task] = set()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -81,8 +82,13 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             trust_env=False, transport=transport,
             timeout=httpx.Timeout(180, connect=5), follow_redirects=False,
         )
-        yield
-        await app.state.http.aclose()
+        try:
+            yield
+        finally:
+            for task in warming_tasks:
+                task.cancel()
+            await asyncio.gather(*warming_tasks, return_exceptions=True)
+            await app.state.http.aclose()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -204,6 +210,17 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         except (httpx.HTTPError, IPPError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
 
+    def warm_camera(client, since):
+        async def prepare():
+            try:
+                await client.get(LOCAL_CAMERA_BATCH, params={"since": since, "limit": 1}, timeout=2)
+            except httpx.HTTPError:
+                pass  # The monitor can retry after the camera becomes available.
+
+        task = asyncio.create_task(prepare())
+        warming_tasks.add(task)
+        task.add_done_callback(warming_tasks.discard)
+
     async def read_print(req, begin_upload):
         data = bytearray()
         inspect_header = config.job_camera and bool(monitor_key(req.headers))
@@ -223,7 +240,9 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 if header.code != 0x0006 or header.values(b"last-document", 1) != [b"\x01"]:
                     inspect_header = False
                 elif header.document:
-                    begin_upload(header.job_id())
+                    since = begin_upload(header.job_id())
+                    if since is not None:
+                        warm_camera(req.app.state.http, since)
                     inspect_header = False
         return bytes(data)
 

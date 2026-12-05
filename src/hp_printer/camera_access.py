@@ -91,6 +91,7 @@ class CameraAccess:
             warming = replace(job, ready_at=time.monotonic(), uploading=True)
             self.jobs[job_id] = warming
             active = job_id, job, warming
+            return warming.ready_at
 
         try:
             yield begin

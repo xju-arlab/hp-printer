@@ -3,9 +3,10 @@ import json
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from hp_printer.agent import Credentials, Routing, create_agent
+from hp_printer.agent import Credentials, Routing, create_agent, forward_document
 from hp_printer.camera_access import CAMERA_BATCH_PATH, MONITOR_HEADER
 from hp_printer.config import CUPS_UUID, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
 from hp_printer.ipp import Attribute, Group, parse, request
@@ -143,3 +144,27 @@ def print_request(client):
                            headers={"Content-Type": "application/ipp"})
     assert response.status_code == 200
     return parse(response.content).code
+
+
+def test_disconnected_cups_client_aborts_unfinished_document():
+    async def scenario():
+        class Connection:
+            async def receive(self):
+                await began.wait()
+                return {"type": "http.disconnect"}
+
+        async def transfer():
+            began.set()
+            try:
+                await asyncio.Future()
+            finally:
+                aborted.set()
+
+        began = asyncio.Event()
+        aborted = asyncio.Event()
+        with pytest.raises(HTTPException) as error:
+            await forward_document(Connection(), transfer())
+        assert error.value.status_code == 499
+        assert aborted.is_set()
+
+    asyncio.run(scenario())

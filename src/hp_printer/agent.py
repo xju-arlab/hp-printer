@@ -65,6 +65,26 @@ class PacedDocument:
             yield self.data[offset : offset + chunk_size]
 
 
+async def forward_document(req, transfer):
+    """Abort a still-streaming upload when the local CUPS backend drops its connection."""
+    async def wait_for_disconnect():
+        while (await req.receive())["type"] != "http.disconnect":
+            pass
+
+    upload = asyncio.create_task(transfer)
+    disconnect = asyncio.create_task(wait_for_disconnect())
+    try:
+        await asyncio.wait((upload, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if upload.done():
+            return upload.result()
+        raise HTTPException(499, "Local print connection closed during document upload")
+    finally:
+        for task in (upload, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(upload, disconnect, return_exceptions=True)
+
+
 class Credentials:
     def __init__(self):
         self.lock = asyncio.Lock()
@@ -344,9 +364,10 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 if direct_cups:
                     route, response = "lan", await client.post(LAN_URL, content=incoming.encode(), headers=headers)
                 else:
-                    route, response = await gateway_request(
+                    transfer = gateway_request(
                         client, "POST", "/ipp/print", content=incoming.encode(), headers=headers,
                     )
+                    route, response = await (forward_document(req, transfer) if incoming.document else transfer)
                 status["route"] = route
                 if response.status_code == 401:
                     status["loginRequired"] = True

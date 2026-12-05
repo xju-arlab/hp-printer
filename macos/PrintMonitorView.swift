@@ -6,9 +6,9 @@ struct PrintMonitorView: View {
     private static let cameraHeight = (width - 2 * padding) * 3 / 4
     private static let queueRowHeight: CGFloat = 35
     private static func queueHeight(_ rows: Int) -> CGFloat { CGFloat(min(rows, 3)) * queueRowHeight }
-    static func size(for jobs: Int, showingCamera: Bool) -> CGSize {
+    static func size(for jobs: Int, showingCamera: Bool, showingMessage: Bool) -> CGSize {
         let queue = jobs > 1 ? queueHeight(jobs - 1) + 47 : 0
-        return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue)
+        return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue + (showingMessage ? 26 : 0))
     }
     private static let beijingTime: DateFormatter = {
         let formatter = DateFormatter()
@@ -33,7 +33,8 @@ struct PrintMonitorView: View {
     private var inkBlack: Color { dark ? .white.opacity(0.75) : Color(red: 0.23, green: 0.28, blue: 0.34) }
 
     var body: some View {
-        let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil)
+        let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil,
+                             showingMessage: controller.cancellationMessage != nil)
         VStack(alignment: .leading, spacing: 12) {
             header
             if let job = controller.job { taskCard(job) }
@@ -42,7 +43,8 @@ struct PrintMonitorView: View {
             } else {
                 HStack(spacing: 7) {
                     Image(systemName: "video")
-                    Text(camera.active ? camera.status : "暂无画面")
+                    Text(controller.queuePaused && controller.job?.outstanding == true
+                         ? "恢复打印后开启直播" : camera.active ? camera.status : "暂无画面")
                         .lineLimit(1)
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -51,6 +53,11 @@ struct PrintMonitorView: View {
             }
             telemetryCard
             if !controller.otherJobs.isEmpty { taskQueue }
+            if let message = controller.cancellationMessage {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(amber)
+            }
         }
         .padding(Self.padding)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -84,11 +91,13 @@ struct PrintMonitorView: View {
     }
 
     private func taskCard(_ job: MonitorJob) -> some View {
-        let tint = job.state == 9 ? mint : job.inProgress ? accent : amber
+        let paused = controller.queuePaused && job.outstanding
+        let running = job.inProgress && !paused
+        let tint = job.state == 9 ? mint : running ? accent : amber
         return HStack(spacing: 11) {
             ZStack {
                 Circle().fill(tint.opacity(0.13))
-                if job.inProgress && !reduceMotion {
+                if running && !reduceMotion {
                     TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                         let seconds = context.date.timeIntervalSinceReferenceDate
                         Circle().trim(from: 0.10, to: 0.75)
@@ -98,7 +107,7 @@ struct PrintMonitorView: View {
                     }
                 }
                 Image(systemName: job.state == 9 ? "checkmark" : job.state == 8 ? "exclamationmark" :
-                      job.state == 7 ? "minus" : job.inProgress ? "printer" : "pause.fill")
+                      job.state == 7 ? "minus" : running ? "printer" : "pause.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(tint)
             }
@@ -106,7 +115,7 @@ struct PrintMonitorView: View {
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 if job.state != 9 {
-                    Text(job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
+                    Text(paused ? "队列已暂停" : job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 jobName(job, prominent: job.state == 9)
@@ -119,6 +128,8 @@ struct PrintMonitorView: View {
                         .font(.system(size: 11, weight: .medium)).monospacedDigit()
                         .foregroundStyle(mint)
                         .accessibilityLabel("已完成，\(job.completionDuration ?? "")")
+                } else if job.outstanding {
+                    cancelButton(job)
                 }
             }
             .fixedSize()
@@ -267,6 +278,27 @@ struct PrintMonitorView: View {
         .background(surface, in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private func cancelButton(_ job: MonitorJob) -> some View {
+        let waiting = controller.cancelling.contains(job.id)
+        return Button {
+            controller.cancel(job.id)
+        } label: {
+            if waiting {
+                ProgressView().controlSize(.small).frame(width: 25, height: 21)
+            } else {
+                Image(systemName: "stop.circle")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(secondary)
+                    .frame(width: 25, height: 21)
+                    .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(waiting)
+        .accessibilityLabel("取消任务 \(job.name)")
+        .help("取消打印任务")
+    }
+
     private func queueRow(_ job: MonitorJob) -> some View {
         HStack(spacing: 9) {
             Image(systemName: job.state == 9 ? "checkmark.circle" : "doc")
@@ -279,6 +311,7 @@ struct PrintMonitorView: View {
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(job.state == 9 ? mint : secondary)
                 .fixedSize()
+            if job.outstanding { cancelButton(job) }
         }
         .frame(height: Self.queueRowHeight)
         .contentShape(Rectangle())
