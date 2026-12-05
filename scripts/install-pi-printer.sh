@@ -81,8 +81,11 @@ if [[ -f "$ppd_file" && -f "$release/scripts/tune-hpcups-ppd.py" ]] && grep -q '
   fi
 fi
 
-# 5. Install and enable non-intrusive recovery watchdog timer.
+# 5. Install and enable non-intrusive recovery watchdog timer (and record cartridge baseline).
 install -m 0644 "$release"/deploy/hp-printer-watchdog.{service,timer} /etc/systemd/system/
+if [[ -f "$release/scripts/recover-usb-printer.sh" && -n "${PRINTER_ADMIN_PIN:-}" ]]; then
+  bash "$release/scripts/recover-usb-printer.sh" --check-cartridge-align --init-baseline || true
+fi
 
 # 6. Keep camera service unit synced and restarted when configured on this Pi.
 if [[ -f /etc/hp-printer/camera.env ]]; then

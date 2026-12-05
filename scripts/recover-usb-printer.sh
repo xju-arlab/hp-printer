@@ -71,9 +71,37 @@ if [[ "${1:-}" == "--align-printhead" ]]; then
   exit 0
 fi
 
+auto_align_check() {
+  local script_dir helper action
+  script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+  helper="${script_dir}/auto-align-cartridge.py"
+  [[ -f "$helper" && -n "${PRINTER_ADMIN_PIN:-}" ]] || return 0
+  action=$(
+    PRINTER_WIFI_IP="$PRINTER_WIFI_IP" \
+    PRINTER_ADMIN_PIN="$PRINTER_ADMIN_PIN" \
+    AUTO_ALIGN_ON_SWAP="${AUTO_ALIGN_ON_SWAP:-1}" \
+    python3 "$helper" "$@" 2>/dev/null || true
+  )
+  case "$action" in
+    alignment_triggered)
+      echo "Detected new HP 47 cartridge(s); automatically triggered printhead alignment (penAlignSemiauto)."
+      ;;
+    baseline_recorded|pending_settle|printer_self_aligned|deferred_printer_alert)
+      echo "Cartridge auto-align status: ${action}"
+      ;;
+  esac
+}
+
+if [[ "${1:-}" == "--check-cartridge-align" ]]; then
+  shift
+  auto_align_check "$@"
+  exit 0
+fi
+
 if [[ "${1:-}" == "--watchdog" ]]; then
   # Only intervene if CUPS queue is stopped/disabled; never wake an idle sleeping printer.
   if lpstat -p HP_DeskJet_4900 2>/dev/null | grep -q "is idle"; then
+    auto_align_check
     exit 0
   fi
   if lpstat -p HP_DeskJet_4900 2>/dev/null | grep -q "now printing"; then
