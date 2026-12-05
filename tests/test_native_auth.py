@@ -73,16 +73,21 @@ def test_consent_uses_authentik_csrf_after_cookie_rotation(login, monkeypatch, r
 
 
 @pytest.mark.parametrize(("challenge", "values", "field"), [
+    ({"component": "ak-stage-identification", "password_fields": False},
+     {"username": "student@example.test"}, "uid_field"),
     ({"component": "ak-stage-identification", "password_fields": True},
      {"username": "synthetic", "password": "synthetic-password"}, "password"),
     ({"component": "ak-stage-password"}, {"password": "synthetic-password"}, "password"),
     ({"component": "ak-stage-authenticator-validate"}, {"code": "000000"}, "code"),
+    ({"component": "ak-stage-authenticator-email", "email": "st***@example.test", "email_required": False},
+     {"code": "123456"}, "code"),
 ])
 @pytest.mark.parametrize("has_cookie", [False, True])
 def test_login_stage_posts_authentik_csrf(login, challenge, values, field, has_cookie):
     def handle(request):
         assert request.headers["X-Authentik-CSRF"] == ("synthetic-csrf" if has_cookie else "")
-        assert json.loads(request.content)[field] == values[field]
+        expected = values["username"] if field == "uid_field" else values[field]
+        assert json.loads(request.content)[field] == expected
         return httpx.Response(200, json=CONSENT)
 
     login.client = httpx.Client(transport=httpx.MockTransport(handle))
@@ -90,6 +95,96 @@ def test_login_stage_posts_authentik_csrf(login, challenge, values, field, has_c
         login.client.cookies.set("authentik_csrf", "synthetic-csrf", domain="auth.icthub.top")
     login.challenge = challenge
     assert login.respond(values)["stage"] == "consent"
+
+
+def test_email_otp_validate_triggers_send_once_and_supports_resend(login, monkeypatch):
+    email_device = {
+        "device_class": "email",
+        "device_uid": "42",
+        "challenge": {"email": "st***@example.test"},
+        "last_used": "2026-12-04T00:00:00Z",
+    }
+    email_challenge = {
+        "component": "ak-stage-authenticator-validate",
+        "device_challenges": [email_device],
+    }
+    sent_bodies = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        sent_bodies.append(body)
+        if "selected_challenge" in body:
+            return httpx.Response(200, json={
+                **email_challenge,
+                "response_errors": {"non_field_errors": [{"string": "Empty response"}]},
+            })
+        if body.get("code") == "000000":
+            return httpx.Response(200, json={
+                **email_challenge,
+                "response_errors": {"code": [{"string": "Invalid Token"}]},
+            })
+        assert body == {"component": "ak-stage-authenticator-validate", "code": "654321"}
+        return httpx.Response(200, json=CONSENT)
+
+    login.client = httpx.Client(transport=httpx.MockTransport(handle))
+    login.challenge = email_challenge
+    first = login.public_challenge()
+    assert first == {
+        "stage": "email-code",
+        "email": "st***@example.test",
+        "can_resend": True,
+        "message": "",
+    }
+    assert len(sent_bodies) == 1
+    assert sent_bodies[0]["selected_challenge"]["device_class"] == "email"
+
+    # Wrong code must not re-send the email automatically.
+    retry = login.respond({"code": "000000"})
+    assert retry["stage"] == "email-code"
+    assert "验证码不正确" in retry["message"]
+    assert len(sent_bodies) == 2
+
+    # Resend respects cooldown, then dispatches selected_challenge again.
+    with pytest.raises(AuthError, match="秒后重新发送"):
+        login.resend()
+    login.resend_after = 0.0
+    resent = login.resend()
+    assert resent == {"stage": "email-code", "email": "st***@example.test", "can_resend": True, "message": ""}
+    assert len(sent_bodies) == 3
+    assert "selected_challenge" in sent_bodies[2]
+
+    # Valid code advances to consent.
+    assert login.respond({"code": "654321"})["stage"] == "consent"
+
+
+def test_email_otp_setup_stage_handles_code_and_blocks_missing_email(login):
+    login.challenge = {
+        "component": "ak-stage-authenticator-email",
+        "email": "st***@example.test",
+        "email_required": False,
+    }
+    assert login.public_challenge() == {
+        "stage": "email-code",
+        "email": "st***@example.test",
+        "can_resend": False,
+        "message": "",
+    }
+
+    login.challenge = {
+        "component": "ak-stage-authenticator-email",
+        "email": None,
+        "email_required": True,
+    }
+    with pytest.raises(AuthError, match="尚未绑定邮箱"):
+        login.public_challenge()
+
+
+def test_admin_totp_validate_still_returns_authenticator_code_stage(login):
+    login.challenge = {
+        "component": "ak-stage-authenticator-validate",
+        "device_challenges": [{"device_class": "totp", "device_uid": "7", "challenge": {}}],
+    }
+    assert login.public_challenge() == {"stage": "code", "message": ""}
 
 
 def test_missing_cookie_does_not_submit_consent(login):
@@ -111,15 +206,139 @@ def test_registration_posts_same_authentik_header(has_cookie):
         assert str(request.url) == EXECUTOR_URL
         assert request.headers["X-Authentik-CSRF"] == ("synthetic-csrf" if has_cookie else "")
         assert "X-CSRFToken" not in request.headers
-        return httpx.Response(200, json={"component": "ak-stage-email"})
+        return httpx.Response(200, json={
+            "component": "ak-stage-authenticator-email",
+            "email": "st***@example.test",
+            "email_required": False,
+        })
 
     registration.client = httpx.Client(transport=httpx.MockTransport(handle))
     if has_cookie:
         registration.client.cookies.set("authentik_csrf", "synthetic-csrf", domain="auth.icthub.top")
     try:
-        assert registration.post({"component": "ak-stage-prompt"})["stage"] == "registration-email"
+        assert registration.post({"component": "ak-stage-prompt"}) == {
+            "stage": "registration-code",
+            "email": "st***@example.test",
+            "message": "",
+        }
     finally:
         registration.close()
+
+
+def test_password_and_email_otp_registration_submit_resend_and_verify():
+    registration = NativeRegistration()
+    registration.client.close()
+    prompt_challenge = {
+        "component": "ak-stage-prompt",
+        "fields": [
+            {"field_key": "username", "type": "username"},
+            {"field_key": "email", "type": "email"},
+            {"field_key": "password", "type": "password"},
+            {"field_key": "password_repeat", "type": "password"},
+            {"field_key": "attributes.icthub_pending_verification", "type": "hidden"},
+        ],
+    }
+    otp_challenge = {
+        "component": "ak-stage-authenticator-email",
+        "email": "al***@example.test",
+        "email_required": False,
+    }
+    posts = []
+
+    def handle(request):
+        if request.method == "GET":
+            if str(request.url).endswith("/icthub-public-registration/"):
+                return httpx.Response(200, text="ok")
+            return httpx.Response(200, json=prompt_challenge)
+        body = json.loads(request.content)
+        posts.append(body)
+        if body["component"] == "ak-stage-prompt":
+            assert body["password"] == "LabPass2026"
+            assert body["password_repeat"] == "LabPass2026"
+            assert body["attributes.icthub_pending_verification"] == "true"
+            return httpx.Response(200, json=otp_challenge)
+        if "email" in body and "code" not in body:
+            return httpx.Response(200, json=otp_challenge)
+        if body.get("code") == "000000":
+            return httpx.Response(200, json={**otp_challenge, "response_errors": {"code": [{"string": "bad"}]}})
+        assert body == {"component": "ak-stage-authenticator-email", "code": "246810"}
+        return httpx.Response(200, json={"component": "xak-flow-redirect", "to": "/"})
+
+    registration.client = httpx.Client(transport=httpx.MockTransport(handle))
+    try:
+        assert registration.start() == {"stage": "registration", "message": ""}
+        with pytest.raises(AuthError, match="密码至少 8 位"):
+            registration.submit({
+                "username": "alice2026",
+                "email": "Alice@example.test",
+                "password": "short",
+                "password_repeat": "short",
+            })
+        assert registration.submit({
+            "username": "alice2026",
+            "email": "Alice@example.test",
+            "password": "LabPass2026",
+            "password_repeat": "LabPass2026",
+        }) == {
+            "stage": "registration-code",
+            "email": "al***@example.test",
+            "message": "",
+        }
+        with pytest.raises(AuthError, match="秒后重新发送"):
+            registration.resend()
+        registration.resend_after = 0.0
+        assert registration.resend() == {
+            "stage": "registration-code",
+            "email": "al***@example.test",
+            "message": "",
+        }
+        bad = registration.verify({"code": "000000"})
+        assert bad["stage"] == "registration-code"
+        assert "验证码不正确" in bad["message"]
+        assert registration.verify({"code": "246810"}) == {"stage": "registration-complete"}
+        assert len(posts) == 4
+    finally:
+        registration.close()
+
+
+def test_native_login_reuses_authenticated_cookies_without_extra_hops(monkeypatch):
+    source_cookies = httpx.Cookies()
+    source_cookies.set("authentik_session", "live-session", domain="auth.icthub.top", path="/")
+    source_cookies.set("other_site", "ignored", domain="evil.example", path="/")
+    session = NativeLogin(cookies=source_cookies)
+    assert session.client.cookies.get("authentik_session", domain="auth.icthub.top") == "live-session"
+    assert session.client.cookies.get("other_site", domain="evil.example") is None
+    session.client.close()
+
+    callback = session.callback + "?" + urlencode({"code": "direct-code", "state": session.state})
+
+    def handle(request):
+        if str(request.url).endswith(".well-known/openid-configuration"):
+            return httpx.Response(200, json={
+                "issuer": "https://auth.icthub.top/application/o/hp-printer/",
+                "authorization_endpoint": ORIGIN + "/application/o/authorize/",
+                "token_endpoint": ORIGIN + "/application/o/token/",
+            })
+        if "/application/o/authorize/" in str(request.url):
+            assert "authentik_session=live-session" in request.headers.get("Cookie", "")
+            return httpx.Response(302, headers={"Location": callback})
+        return httpx.Response(200, json={
+            "id_token": "direct-id",
+            "access_token": "direct-access",
+            "refresh_token": "direct-refresh",
+        })
+
+    class Verifier:
+        def verify(self, token, **kwargs):
+            return {"sub": "registered-user"}
+
+    monkeypatch.setattr("hp_printer.native_auth.TokenVerifier", Verifier)
+    session.client = httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=False)
+    session.client.cookies.set("authentik_session", "live-session", domain="auth.icthub.top", path="/")
+    try:
+        assert session.start() == {"stage": "authenticated"}
+    finally:
+        session.close()
 
 
 def test_consent_descriptions_are_localized_and_unknown_permissions_remain_visible(login):

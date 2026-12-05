@@ -1,4 +1,4 @@
-"""Native client for the existing public Authentik enrollment flow."""
+"""Native client for the password + email-OTP Authentik enrollment flow."""
 
 import re
 import time
@@ -24,16 +24,20 @@ class NativeRegistration:
         self.deadline = time.monotonic() + 1800
         self.component = ""
         self.has_pending_field = False
+        self.email = ""
+        self.masked_email = ""
         self.resend_after = 0.0
 
     def close(self):
         self.client.cookies.clear()
         self.client.close()
         self.component = ""
+        self.email = ""
+        self.masked_email = ""
 
     def check_deadline(self):
         if time.monotonic() > self.deadline:
-            raise AuthError("注册已超时，请返回后重新开始；已收到验证邮件可继续使用其中的链接。")
+            raise AuthError("注册已超时，请返回后重新开始。")
 
     def start(self):
         self.check_deadline()
@@ -42,9 +46,14 @@ class NativeRegistration:
         response.raise_for_status()
         return self.read(self.client.get(EXECUTOR_URL))
 
-    def read(self, response):
+    def read(self, response, *, resent=False):
         if response.status_code == 429:
             raise AuthError("操作太频繁，请稍后重试。")
+        if response.is_redirect:
+            location = response.headers.get("location", "")
+            if location.startswith("/api/v3/flows/executor/"):
+                return self.read(self.client.get(ORIGIN + location))
+            return {"stage": "registration-complete"}
         if response.status_code not in (200, 400):
             response.raise_for_status()
         challenge = response.json()
@@ -63,15 +72,21 @@ class NativeRegistration:
             # Never echo server field values or arbitrary validation messages.
             errors = challenge.get("response_errors") or {}
             return {"stage": "registration", "message": self.error_message(errors)}
-        if component == "ak-stage-email":
-            first_email = self.component != component
+        if component == "ak-stage-authenticator-email":
+            if challenge.get("email_required"):
+                raise AuthError("注册流程已改变，请返回后重试。")
+            first_code = self.component != component
             self.component = component
-            if first_email:
+            if first_code:
                 self.resend_after = time.monotonic() + 60
-            return {"stage": "registration-email"}
-        # Enrollment never creates a printer token or bypasses email verification.
-        # The email link restores the flow in the user's mail/browser environment.
-        raise AuthError("注册流程已改变，请返回后重试；已收到验证邮件可继续使用其中的链接。")
+            self.masked_email = str(challenge.get("email") or self.masked_email)
+            errors = challenge.get("response_errors") or {}
+            message = "" if resent else ("邮箱验证码不正确或已过期，请检查后重试。" if errors else "")
+            return {"stage": "registration-code", "email": self.masked_email, "message": message}
+        if component == "xak-flow-redirect":
+            self.component = ""
+            return {"stage": "registration-complete"}
+        raise AuthError("注册流程已改变，请返回后重试。")
 
     @staticmethod
     def error_message(errors):
@@ -87,13 +102,13 @@ class NativeRegistration:
             return "密码未通过验证，请使用至少 8 位、包含字母和数字的密码。"
         return "注册信息未通过验证，请检查后重试；已有账号可直接登录。"
 
-    def post(self, body):
+    def post(self, body, *, resent=False):
         csrf = next((cookie.value for cookie in self.client.cookies.jar if cookie.name == "authentik_csrf"), "")
         # Public enrollment starts anonymously, before Authentik issues a CSRF
         # cookie. Include the current token whenever the server has set one.
         return self.read(self.client.post(EXECUTOR_URL, json=body, headers={
             "Origin": ORIGIN, "Referer": REGISTRATION_URL, CSRF_HEADER: csrf,
-        }))
+        }), resent=resent)
 
     def submit(self, values):
         self.check_deadline()
@@ -111,23 +126,38 @@ class NativeRegistration:
             raise AuthError("密码至少 8 位，需包含字母和数字。")
         if repeat != password:
             raise AuthError("两次密码不一致，请重新确认。")
+        self.email = email.casefold()
         # Recover from a lost POST response before creating anything again.
         current = self.read(self.client.get(EXECUTOR_URL))
-        if current["stage"] == "registration-email":
+        if current["stage"] in ("registration-code", "registration-complete"):
             return current
-        body = {"component": "ak-stage-prompt", "username": username, "email": email,
-                "password": password, "password_repeat": repeat}
+        body = {
+            "component": "ak-stage-prompt",
+            "username": username,
+            "email": email,
+            "password": password,
+            "password_repeat": repeat,
+        }
         if self.has_pending_field:
             body[PENDING_FIELD] = "true"
         return self.post(body)
 
+    def verify(self, values):
+        self.check_deadline()
+        if self.component != "ak-stage-authenticator-email":
+            raise AuthError("请先提交注册信息。")
+        code = str(values.get("code", "")).strip()[:32]
+        if not code:
+            raise AuthError("请输入邮箱验证码。")
+        return self.post({"component": "ak-stage-authenticator-email", "code": code})
+
     def resend(self):
         self.check_deadline()
-        if self.component != "ak-stage-email":
+        if self.component != "ak-stage-authenticator-email" or not self.email:
             raise AuthError("请先提交注册信息。")
         remaining = int(max(0, self.resend_after - time.monotonic()) + 0.999)
         if remaining:
             raise AuthError(f"请在 {remaining} 秒后重新发送。")
         # Apply cooldown even if delivery/response fails; never retry automatically.
         self.resend_after = time.monotonic() + 60
-        return self.post({"component": "ak-stage-email"})
+        return self.post({"component": "ak-stage-authenticator-email", "email": self.email}, resent=True)

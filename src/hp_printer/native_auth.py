@@ -30,23 +30,33 @@ CONSENT_PERMISSIONS = {
 
 
 class NativeLogin:
-    def __init__(self):
+    def __init__(self, *, cookies=None):
         self.client = httpx.Client(
             timeout=30, trust_env=False, follow_redirects=False,
             headers={"User-Agent": f"ICTHubPrinter/{__version__}", "Accept": "application/json"},
         )
+        if cookies is not None:
+            for cookie in cookies.jar:
+                if (cookie.domain or "").lstrip(".") == "auth.icthub.top":
+                    self.client.cookies.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path)
         self.state, self.nonce, self.verifier = (secrets.token_urlsafe(40) for _ in range(3))
         self.callback = f"http://127.0.0.1:{CALLBACK_PORT}/callback"
         self.deadline = time.monotonic() + 600
         self.executor = ""
         self.flow_page = ""
         self.challenge = {}
+        self.email_challenge = None
+        self.email_challenge_uid = None
+        self.resend_after = 0.0
         self.tokens = None
 
     def close(self):
         self.client.cookies.clear()
         self.client.close()
         self.challenge = {}
+        self.email_challenge = None
+        self.email_challenge_uid = None
+        self.resend_after = 0.0
         self.tokens = None
         self.verifier = ""
 
@@ -109,6 +119,44 @@ class NativeLogin:
             raise AuthError("登录流程返回了无法识别的页面，请联系管理员。")
         raise AuthError("登录流程跳转次数过多，请重新登录。")
 
+    def _post_executor(self, body, *, require_csrf=False):
+        csrf = next((c.value for c in self.client.cookies.jar if c.name == "authentik_csrf"), "")
+        # Anonymous flow entry may not have a CSRF cookie yet. Login rotates
+        # and sets it before the authenticated consent request.
+        if require_csrf and not csrf:
+            raise AuthError("登录会话已过期，请返回并重新登录。")
+        return self.client.post(self.executor, json=body, headers={
+            "Origin": ORIGIN, "Referer": self.flow_page, CSRF_HEADER: csrf,
+        })
+
+    def _trigger_email_challenge(self, device):
+        selected = {
+            "device_class": device.get("device_class", "email"),
+            "device_uid": str(device.get("device_uid", "")),
+            "challenge": device.get("challenge") or {},
+        }
+        if device.get("last_used") is not None:
+            selected["last_used"] = device["last_used"]
+        # Authentik's AuthenticatorValidateStage sends the email OTP only when
+        # selected_challenge is posted. Without `code`, Authentik responds with
+        # a validation challenge while having already dispatched the email.
+        response = self._post_executor({
+            "component": "ak-stage-authenticator-validate",
+            "selected_challenge": selected,
+        })
+        if response.status_code == 429:
+            raise AuthError("操作太频繁，请稍后重试。")
+        if response.status_code not in (200, 400):
+            response.raise_for_status()
+        payload = response.json()
+        component = payload.get("component")
+        if component == "ak-stage-flow-error":
+            self.challenge = payload
+            self.public_challenge()
+        if component == "ak-stage-access-denied":
+            raise AuthError("账号未启用、尚未完成邮箱验证，或暂时无法使用打印服务。")
+        self.resend_after = time.monotonic() + 60
+
     def public_challenge(self):
         challenge = self.challenge
         component = challenge.get("component")
@@ -119,14 +167,43 @@ class NativeLogin:
         if component == "ak-stage-identification":
             if challenge.get("captcha_stage"):
                 raise AuthError("此账号的登录流程要求图形验证码，当前安装器暂不支持。")
-            return {**common, "stage": "identity", "password": bool(challenge.get("password_fields"))}
+            has_password = bool(challenge.get("password_fields"))
+            if errors:
+                common["message"] = (
+                    "账号或密码未通过验证，请检查后重试。"
+                    if has_password
+                    else "未找到该账号或邮箱，请检查后重试，或先点击“注册账号”。"
+                )
+            return {**common, "stage": "identity", "password": has_password}
         if component == "ak-stage-password":
+            if errors:
+                common["message"] = "密码未通过验证，请检查后重试。"
             return {**common, "stage": "password"}
         if component == "ak-stage-authenticator-validate":
             devices = challenge.get("device_challenges") or []
+            email_device = next((d for d in devices if d.get("device_class") == "email"), None)
+            if email_device is not None and not any(d.get("device_class") in ("totp", "static") for d in devices):
+                uid = str(email_device.get("device_uid", ""))
+                if self.email_challenge_uid != uid:
+                    self._trigger_email_challenge(email_device)
+                    self.email_challenge = email_device
+                    self.email_challenge_uid = uid
+                if errors:
+                    common["message"] = "邮箱验证码不正确或已过期，请检查后重试。"
+                masked = str((email_device.get("challenge") or {}).get("email") or "")
+                return {**common, "stage": "email-code", "email": masked, "can_resend": True}
             if not any(d.get("device_class") in ("totp", "static") for d in devices):
-                raise AuthError("此账号需要安全密钥或其他验证方式；当前安装器支持动态验证码和恢复码。")
+                raise AuthError("此账号需要安全密钥或其他验证方式；当前安装器支持邮箱验证码、动态验证码和恢复码。")
+            if errors:
+                common["message"] = "动态验证码未通过验证，请检查后重试。"
             return {**common, "stage": "code"}
+        if component == "ak-stage-authenticator-email":
+            if challenge.get("email_required"):
+                raise AuthError("该账号尚未绑定邮箱，请先在网页端绑定邮箱后重试。")
+            if errors:
+                common["message"] = "邮箱验证码不正确或已过期，请检查后重试。"
+            masked = str(challenge.get("email") or "")
+            return {**common, "stage": "email-code", "email": masked, "can_resend": False}
         if component == "ak-stage-consent":
             permissions = challenge.get("permissions", []) + challenge.get("additional_permissions", [])
             descriptions = [CONSENT_PERMISSIONS.get(p.get("id"), str(p.get("name", ""))[:200])
@@ -142,8 +219,20 @@ class NativeLogin:
             suffix = f"（记录编号：{request_id}）" if re.fullmatch(r"[a-fA-F0-9-]{32,36}", request_id) else ""
             raise AuthError("登录服务未能完成授权，请返回后重新登录。" + suffix)
         if component == "ak-stage-access-denied":
-            raise AuthError("账号暂时无法使用打印服务，请确认邮箱已验证且账号处于启用状态。")
+            raise AuthError("账号未启用、尚未完成邮箱验证，或暂时无法使用打印服务。")
         raise AuthError("账号要求的验证步骤暂不受安装器支持，请联系管理员。")
+
+    def resend(self):
+        self.check_deadline()
+        if self.challenge.get("component") != "ak-stage-authenticator-validate" or not self.email_challenge:
+            raise AuthError("当前步骤不支持重新发送验证码。")
+        remaining = int(max(0, self.resend_after - time.monotonic()) + 0.999)
+        if remaining:
+            raise AuthError(f"请在 {remaining} 秒后重新发送。")
+        self.resend_after = time.monotonic() + 60
+        self._trigger_email_challenge(self.email_challenge)
+        masked = str((self.email_challenge.get("challenge") or {}).get("email") or "")
+        return {"stage": "email-code", "email": masked, "can_resend": True, "message": ""}
 
     def respond(self, values):
         self.check_deadline()
@@ -155,20 +244,15 @@ class NativeLogin:
                 body["password"] = str(values.get("password", ""))[:4096]
         elif component == "ak-stage-password":
             body["password"] = str(values.get("password", ""))[:4096]
-        elif component == "ak-stage-authenticator-validate":
+        elif component in ("ak-stage-authenticator-validate", "ak-stage-authenticator-email"):
             body["code"] = str(values.get("code", "")).strip()[:128]
         elif component == "ak-stage-consent" and values.get("accept") is True:
             body["token"] = self.challenge["token"]
         else:
             raise AuthError("登录步骤不匹配，请重新登录。")
-        csrf = next((c.value for c in self.client.cookies.jar if c.name == "authentik_csrf"), "")
-        # Anonymous flow entry may not have a CSRF cookie yet. Login rotates
-        # and sets it before the authenticated consent request.
-        if component == "ak-stage-consent" and not csrf:
-            raise AuthError("登录会话已过期，请返回并重新登录。")
-        response = self.client.post(self.executor, json=body, headers={
-            "Origin": ORIGIN, "Referer": self.flow_page, CSRF_HEADER: csrf,
-        })
+        response = self._post_executor(body, require_csrf=(component == "ak-stage-consent"))
+        if response.status_code == 429:
+            raise AuthError("操作太频繁，请稍后重试。")
         if response.is_redirect:
             return self.advance(urljoin(self.executor, response.headers["location"]))
         # Validation failures use a challenge with response_errors, including HTTP 400.

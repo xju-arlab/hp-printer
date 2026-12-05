@@ -50,6 +50,8 @@ def run():
                         result = session.start()
                     elif command == "respond-login" and session:
                         result = session.respond(values)
+                    elif command == "resend-login-code" and session:
+                        result = session.resend()
                     elif command == "start-registration":
                         if session:
                             session.close()
@@ -60,6 +62,20 @@ def run():
                         result = registration.start()
                     elif command == "submit-registration" and registration:
                         result = registration.submit(values)
+                    elif command == "verify-registration" and registration:
+                        result = registration.verify(values)
+                        if result.get("stage") == "registration-complete":
+                            if session:
+                                session.close()
+                            session = NativeLogin(cookies=registration.client.cookies)
+                            registration.close()
+                            registration = None
+                            try:
+                                result = session.start()
+                            except (AuthError, httpx.HTTPError):
+                                session.close()
+                                session = None
+                                result = {"stage": "registration-complete"}
                     elif command == "resend-registration" and registration:
                         result = registration.resend()
                     elif command == "reuse-login":
