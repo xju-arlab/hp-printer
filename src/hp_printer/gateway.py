@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -248,8 +249,10 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
 
     @app.post("/ipp/print")
     async def print_request(req: Request):
+        started = time.perf_counter()
         # Validate credentials before reading potentially large print documents.
         claims = await asyncio.to_thread(identity, req)
+        authenticated = time.perf_counter()
         owner = owner_key(claims)
         if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/ipp":
             raise HTTPException(415, "IPP data required")
@@ -262,7 +265,18 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                     data = await read_print(req, begin_upload)
                 except TimeoutError:
                     raise HTTPException(408, "Upload timed out before submission") from None
-                return await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
+                received = time.perf_counter()
+                response = await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
+                operation = int.from_bytes(data[2:4], "big")
+                if operation in (0x0002, 0x0006):
+                    log.info(
+                        "Print submission op=0x%04x request_bytes=%d auth_ms=%.1f receive_ms=%.1f "
+                        "cups_ms=%.1f ipp_result=0x%04x",
+                        operation, len(data), (authenticated - started) * 1000,
+                        (received - authenticated) * 1000, (time.perf_counter() - received) * 1000,
+                        int.from_bytes(response.body[2:4], "big"),
+                    )
+                return response
 
     async def submit_ipp(client, data, owner, device, expires):
         try:

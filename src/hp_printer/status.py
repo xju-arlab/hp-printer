@@ -74,6 +74,13 @@ class PrinterStatus:
         self.cached = None
         self.previous = {}
 
+    def last_reading(self, name):
+        return self.previous.get(name, {
+            "observedAt": None, "state": "unknown", "stateLabel": "暂不可读", "reasons": [],
+            "paperEmpty": None, "paperLow": None, "paperLabel": "暂不可读",
+            "acceptingJobs": None, "queuedJobCount": None, "supplies": [],
+        })
+
     async def read_source(self, client, name, url):
         message = request(uri=url.replace("http://", "ipp://", 1))
         message.replace(b"requested-attributes", 0x44, ATTRIBUTES[0])
@@ -95,32 +102,35 @@ class PrinterStatus:
             return result
         except (httpx.HTTPError, IPPError, ValueError):
             # Keep the last readings with explicit age/stale flags, never fake 0% ink.
-            previous = self.previous.get(name, {
-                "observedAt": None, "state": "unknown", "stateLabel": "暂不可读", "reasons": [],
-                "paperEmpty": None, "paperLow": None, "paperLabel": "暂不可读",
-                "acceptingJobs": None, "queuedJobCount": None, "supplies": [],
-            })
-            return {**previous, "reachable": False, "stale": True, "error": "unreachable"}
+            return {**self.last_reading(name), "reachable": False, "stale": True, "error": "unreachable"}
 
     async def get(self, client):
         async with self.lock:
             if self.cached is not None and time.monotonic() - self.checked_at < 15:
                 return self.cached
-            device, queue = await asyncio.gather(
-                self.read_source(client, "device", "http://127.0.0.1:60000/ipp/print"),
-                self.read_source(client, "queue", self.cups_url),
-            )
+            queue = await self.read_source(client, "queue", self.cups_url)
+            printing = queue["reachable"] and queue["state"] == "processing"
+            if printing:
+                # The DeskJet uses one IPP-over-USB interface. Give CUPS exclusive
+                # use while it sends pages or waits for the device's terminal state.
+                device = {**self.last_reading("device"), "reachable": False,
+                          "stale": True, "deferred": True}
+            else:
+                device = await self.read_source(client, "device", "http://127.0.0.1:60000/ipp/print")
+
+            reported = queue if printing else device
             self.cached = {
                 "schemaVersion": 1, "printerName": PRINTER_NAME, "model": "HP DeskJet 4900 series",
                 "checkedAt": timestamp(), "observedAt": device["observedAt"], "refreshAfterSeconds": 15,
-                "online": device["reachable"], "stale": device["stale"],
-                "state": device["state"] if device["reachable"] else "unknown",
-                "stateLabel": device["stateLabel"] if device["reachable"] else "暂时无法读取设备",
-                "paperEmpty": device["paperEmpty"] if device["reachable"] else None,
-                "paperLow": device["paperLow"] if device["reachable"] else None,
-                "paperLabel": device["paperLabel"] if device["reachable"] else "暂不可读",
+                "online": reported["reachable"], "stale": reported["stale"],
+                "state": reported["state"] if reported["reachable"] else "unknown",
+                "stateLabel": reported["stateLabel"] if reported["reachable"] else "暂时无法读取设备",
+                "paperEmpty": reported["paperEmpty"] if reported["reachable"] else None,
+                "paperLow": reported["paperLow"] if reported["reachable"] else None,
+                "paperLabel": reported["paperLabel"] if reported["reachable"] else "暂不可读",
                 "supplies": device["supplies"], "suppliesApproximate": True,
-                "source": "device", "device": device, "queue": queue,
+                "suppliesStale": device["stale"],
+                "source": "queue" if printing else "device", "device": device, "queue": queue,
                 "paperReportsDiffer": (
                     device["paperEmpty"] != queue["paperEmpty"]
                     if device["reachable"] and queue["reachable"]
