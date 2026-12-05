@@ -35,6 +35,16 @@ CAMERA_FPS=5
 
 µStreamer 的 `JPEG` 输入对应摄像头列出的 `MJPG`。如果设备只支持 `YUYV`，可设 `CAMERA_FORMAT=YUYV` 和 `CAMERA_RESOLUTION=640x480` 起步。采集服务把摄像头权限交给系统 `video` 组。
 
+实验室树莓派目前接入的 Microdia / Sonix USB 2.0 摄像头（`0c45:6340`）只提供 YUYV。实测用以下配置可连续直播。5 秒的设备读帧超时也适用于首帧等待。
+
+```ini
+CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera-video-index0
+CAMERA_FORMAT=YUYV
+CAMERA_RESOLUTION=640x480
+CAMERA_FPS=5
+CAMERA_DEVICE_TIMEOUT=5
+```
+
 在 `/opt/hp-printer/current` 已部署包含 `camera` 命令的版本后，通过下列命令启用可选服务。现有打印安装脚本会照常部署网关，摄像头服务由这一步单独启用。
 
 ```bash
