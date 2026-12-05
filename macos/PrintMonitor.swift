@@ -184,7 +184,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
                 refreshTelemetry()
                 preparePanel()
                 revealTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(1500))
+                    try? await Task.sleep(for: .seconds(7))
                     guard !Task.isCancelled else { return }
                     self?.reveal(job.id)
                 }
@@ -199,7 +199,11 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         guard selected == id else { return }
         revealTask?.cancel()
         revealTask = nil
-        if panel?.isVisible != true { showPanel() }
+        if panel?.isVisible == true {
+            resizePanel()
+        } else {
+            showPanel()
+        }
     }
 
     private func scheduleAdvance(after id: MonitorJob.Key) {
@@ -250,7 +254,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
-            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count)),
+            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil)),
                                       styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
             window.contentView = content
@@ -282,7 +286,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func resizePanel() {
         guard let panel else { return }
-        let size = PrintMonitorView.size(for: jobs.count)
+        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil)
         if panel.frame.size != size {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
         }

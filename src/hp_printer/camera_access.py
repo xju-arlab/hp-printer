@@ -3,7 +3,8 @@
 import re
 import struct
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 
 from .ipp import Attribute, parse, request
 
@@ -33,6 +34,7 @@ class CameraJob:
     device: str
     expires: float
     ready_at: float | None
+    uploading: bool = False
 
 
 @dataclass
@@ -75,10 +77,39 @@ class CameraAccess:
         else:
             self.jobs.pop(job_id, None)
 
+    @contextmanager
+    def document_upload(self, owner, device):
+        active = None
+
+        def begin(job_id):
+            nonlocal active
+            job = self.jobs.get(job_id)
+            if not job or (job.owner, job.device) != (owner, device) or job.ready_at is not None:
+                return
+            if job.expires <= time.monotonic():
+                return
+            warming = replace(job, ready_at=time.monotonic(), uploading=True)
+            self.jobs[job_id] = warming
+            active = job_id, job, warming
+
+        try:
+            yield begin
+        finally:
+            if active is not None:
+                job_id, original, warming = active
+                if self.jobs.get(job_id) is warming:
+                    self.jobs[job_id] = original
+                if self.view is not None and self.view.job is warming and not self.view.completed:
+                    self.view = None
+
     def document_sent(self, job_id, owner, device):
         job = self.jobs.get(job_id)
-        if job and (job.owner, job.device) == (owner, device) and job.ready_at is None:
-            self.jobs[job_id] = CameraJob(owner, device, job.expires, time.monotonic())
+        if job and (job.owner, job.device) == (owner, device) and (job.ready_at is None or job.uploading):
+            committed = replace(job, ready_at=job.ready_at if job.ready_at is not None else time.monotonic(),
+                                uploading=False)
+            self.jobs[job_id] = committed
+            if self.view is not None and self.view.job is job:
+                self.view.job = committed
 
     async def _query(self, client, message):
         response = await client.post(self.cups_url, content=message.encode(), timeout=3,

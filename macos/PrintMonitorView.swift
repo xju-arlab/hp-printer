@@ -6,15 +6,15 @@ struct PrintMonitorView: View {
     private static let cameraHeight = (width - 2 * padding) * 3 / 4
     private static let queueRowHeight: CGFloat = 35
     private static func queueHeight(_ rows: Int) -> CGFloat { CGFloat(min(rows, 3)) * queueRowHeight }
-    static func size(for jobs: Int) -> CGSize {
+    static func size(for jobs: Int, showingCamera: Bool) -> CGSize {
         let queue = jobs > 1 ? queueHeight(jobs - 1) + 47 : 0
-        return CGSize(width: width, height: cameraHeight + 259 + queue)
+        return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue)
     }
     private static let beijingTime: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        formatter.dateFormat = "MM-dd HH:mm:ss"
+        formatter.dateFormat = "MM-dd HH:mm"
         return formatter
     }()
     @ObservedObject var controller: PrintMonitorController
@@ -33,11 +33,22 @@ struct PrintMonitorView: View {
     private var inkBlack: Color { dark ? .white.opacity(0.75) : Color(red: 0.23, green: 0.28, blue: 0.34) }
 
     var body: some View {
-        let size = Self.size(for: controller.jobs.count)
+        let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil)
         VStack(alignment: .leading, spacing: 12) {
             header
             if let job = controller.job { taskCard(job) }
-            cameraCard
+            if let frame = camera.frame {
+                cameraCard(frame)
+            } else {
+                HStack(spacing: 7) {
+                    Image(systemName: "video")
+                    Text(camera.active ? camera.status : "暂无画面")
+                        .lineLimit(1)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(secondary)
+                .frame(height: 28)
+            }
             telemetryCard
             if !controller.otherJobs.isEmpty { taskQueue }
         }
@@ -98,14 +109,19 @@ struct PrintMonitorView: View {
                     Text(job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
                         .accessibilityAddTraits(.updatesFrequently)
                 }
-                jobDetails(job, prominent: job.state == 9)
+                jobName(job, prominent: job.state == 9)
             }
-            Spacer(minLength: 0)
-            if job.state == 9 {
-                Text(job.completionDuration ?? job.label).font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(mint).fixedSize()
-                    .accessibilityLabel("已完成，\(job.completionDuration ?? "")")
+            Spacer(minLength: 2)
+            VStack(alignment: .trailing, spacing: 4) {
+                jobTime(job)
+                if job.state == 9 {
+                    Text(job.completionDuration ?? job.label)
+                        .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(mint)
+                        .accessibilityLabel("已完成，\(job.completionDuration ?? "")")
+                }
             }
+            .fixedSize()
         }
         .padding(11)
         .frame(height: 73)
@@ -113,26 +129,12 @@ struct PrintMonitorView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: job.state)
     }
 
-    private var cameraCard: some View {
+    private func cameraCard(_ frame: NSImage) -> some View {
         ZStack(alignment: .topLeading) {
-            Color.black.opacity(dark ? 0.53 : 0.88)
-            if let frame = camera.frame {
-                Image(nsImage: frame).resizable().interpolation(.medium).scaledToFill()
-                    .frame(width: Self.width - 2 * Self.padding, height: Self.cameraHeight)
-                    .accessibilityLabel("出纸口实时画面")
-            } else {
-                VStack(spacing: 8) {
-                    if camera.active {
-                        ProgressView().controlSize(.small).tint(.white)
-                        Text(camera.status).font(.system(size: 12))
-                    } else {
-                        Image(systemName: "video.slash").font(.system(size: 20))
-                    }
-                }
-                .foregroundStyle(Color(red: 0.69, green: 0.75, blue: 0.83))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if camera.frame != nil && camera.active {
+            Image(nsImage: frame).resizable().interpolation(.medium).scaledToFill()
+                .frame(width: Self.width - 2 * Self.padding, height: Self.cameraHeight)
+                .accessibilityLabel("出纸口实时画面")
+            if camera.active {
                 liveDot
                     .padding(9)
                     .accessibilityLabel("实时画面")
@@ -213,15 +215,25 @@ struct PrintMonitorView: View {
         .accessibilityHint(supply.low == true ? "墨量偏低" : "")
     }
 
-    private func jobDetails(_ job: MonitorJob, prominent: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: prominent ? 5 : 2) {
-            Text(job.name.isEmpty ? "未命名文档" : job.name)
-                .font(.system(size: prominent ? 14 : 12, weight: prominent ? .medium : .regular))
-                .foregroundStyle(prominent ? Color.primary : secondary)
-                .lineLimit(1).truncationMode(.middle)
-            Text(Self.beijingTime.string(from: job.timestamp))
-                .font(.system(size: 10)).monospacedDigit().foregroundStyle(secondary)
-                .accessibilityLabel("北京时间 \(Self.beijingTime.string(from: job.timestamp))")
+    private func jobName(_ job: MonitorJob, prominent: Bool = false) -> some View {
+        Text(job.name.isEmpty ? "未命名文档" : job.name)
+            .font(.system(size: prominent ? 14 : 12, weight: prominent ? .medium : .regular))
+            .foregroundStyle(prominent ? Color.primary : secondary)
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    private func jobTime(_ job: MonitorJob) -> some View {
+        let time = Self.beijingTime.string(from: job.timestamp)
+        return Text(time)
+            .font(.system(size: 10, weight: .medium)).monospacedDigit()
+            .foregroundStyle(secondary)
+            .accessibilityLabel("北京时间 \(time)")
+    }
+
+    private func jobDetails(_ job: MonitorJob) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            jobName(job)
+            jobTime(job)
         }
     }
 

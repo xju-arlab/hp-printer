@@ -15,6 +15,9 @@ LOCAL_URL = f"http://127.0.0.1:{LOCAL_PORT}{PRINTER_PATH}"
 LAN_URL = f"http://192.168.5.87:631{PRINTER_PATH}"
 PRINTER_UUID = "urn:uuid:36b6d66a-e081-5874-bd1a-cf8d00edc991"
 CUPS_UUID = "urn:uuid:67cd2fe6-5447-3ddb-6acb-756a0120186b"
+MAX_DOCUMENT_BYTES = 50_000_000
+MAX_IPP_ATTRIBUTES = 1024 * 1024
+MAX_PRINT_REQUEST_BYTES = MAX_DOCUMENT_BYTES + MAX_IPP_ATTRIBUTES
 
 
 @dataclass(frozen=True)
@@ -26,7 +29,7 @@ class GatewayConfig:
     issuer: str = ISSUER
     client_id: str = CLIENT_ID
     required_group: str = REQUIRED_GROUP
-    max_request_bytes: int = 80 * 1024 * 1024
+    max_request_bytes: int = MAX_PRINT_REQUEST_BYTES
     job_camera: bool = False
     campus_enrollment: bool = False
 

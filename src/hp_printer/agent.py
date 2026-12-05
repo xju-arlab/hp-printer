@@ -27,7 +27,15 @@ from .camera_access import (
     monitor_key,
 )
 from .campus_client import CampusRelay
-from .config import CUPS_UUID, LAN_URL, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
+from .config import (
+    CUPS_UUID,
+    LAN_URL,
+    LOCAL_PORT,
+    MAX_DOCUMENT_BYTES,
+    MAX_PRINT_REQUEST_BYTES,
+    PRINTER_PATH,
+    PUBLIC_URL,
+)
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import (
     CREATE_OPERATIONS,
@@ -41,6 +49,20 @@ from .ipp import (
 from .lan import LAN_GATEWAY_URL, lan_transports
 
 log = logging.getLogger("hp_printer.agent")
+
+
+class PacedDocument:
+    """Keep bulk campus uploads from filling the tunnel's short packet queues."""
+
+    def __init__(self, data):
+        self.data = data
+
+    async def __aiter__(self):
+        chunk_size = 16 * 1024
+        for offset in range(0, len(self.data), chunk_size):
+            if offset:
+                await asyncio.sleep(0.008)
+            yield self.data[offset : offset + chunk_size]
 
 
 class Credentials:
@@ -163,8 +185,13 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
     async def gateway_request(client, method, path, **kwargs):
         direct = await use_lan(client)
         if direct is not None:
+            direct_options = kwargs
+            content = kwargs.get("content")
+            if campus is not None and direct is campus.http and isinstance(content, bytes) and len(content) >= 1024 * 1024:
+                headers = {**kwargs["headers"], "Content-Length": str(len(content))}
+                direct_options = {**kwargs, "content": PacedDocument(content), "headers": headers}
             try:
-                return "lan", await direct.request(method, LAN_GATEWAY_URL + path, **kwargs)
+                return "lan", await direct.request(method, LAN_GATEWAY_URL + path, **direct_options)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError):
                 # The upstream did not receive this request.
                 mark_lan(None)
@@ -284,11 +311,14 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         async with semaphore:
             body = bytearray()
             async for chunk in req.stream():
-                if len(body) + len(chunk) > 80 * 1024 * 1024:
-                    raise HTTPException(413, "Maximum print request is 80 MiB")
+                if len(body) + len(chunk) > MAX_PRINT_REQUEST_BYTES:
+                    raise HTTPException(413, "Print document limit is 50 MB")
                 body.extend(chunk)
             try:
                 incoming = parse(bytes(body))
+                if len(incoming.document) > MAX_DOCUMENT_BYTES:
+                    return Response(response_error(incoming, 0x0408, "Print document limit is 50 MB"),
+                                    media_type="application/ipp")
                 prepare_request(incoming, "localhost:631")
                 job_id = incoming.job_id()
             except IPPError as exc:
@@ -324,8 +354,9 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 if response.status_code != 200:
                     raise httpx.HTTPError("Upstream rejected request")
                 outgoing = parse(response.content, allow_document=False)
-            except (httpx.HTTPError, IPPError):
-                log.warning("Request outcome uncertain operation=%s", incoming.code)
+            except (httpx.HTTPError, IPPError) as exc:
+                log.warning("Print backend request failed operation=%s bytes=%s (%s)",
+                            incoming.code, len(body), type(exc).__name__)
                 return Response(response_error(incoming, 0x0500, "Print result unknown; inspect queue before retrying"), media_type="application/ipp")
             if outgoing.code < 0x400 and incoming.code in CREATE_OPERATIONS:
                 new_id = outgoing.job_id()

@@ -6,6 +6,7 @@ state_dir = "/var/lib/hp-printer"
 issuer = "https://auth.icthub.top/application/o/hp-printer/"
 client_id = "icthub-hp-printer-windows"
 required_group = "hp-printer-users"
-max_request_bytes = 83886080
+# 50 MB document plus up to 1 MiB for IPP attributes.
+max_request_bytes = 51048576
 job_camera = false
 campus_enrollment = false

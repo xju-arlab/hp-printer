@@ -1,3 +1,4 @@
+import asyncio
 import struct
 import time
 from dataclasses import replace
@@ -217,3 +218,78 @@ def test_reused_cups_job_id_cannot_be_cancelled(tmp_path):
     with TestClient(app) as client:
         assert parse(send(client, cancel).content).code == 0x0406
     assert calls == [9]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_camera_warms_during_authorized_document_upload(tmp_path, overflow):
+    async def scenario():
+        owner = owner_key({"iss": ISSUER, "sub": "user-a"})
+        headers = {"Authorization": "Bearer user-a", MONITOR_HEADER: "a" * 43}
+        print_headers = {**headers, "Content-Type": "application/ipp"}
+        gateway_has_prefix = asyncio.Event()
+        finish_upload = asyncio.Event()
+        forwarded = []
+
+        def backend(req):
+            if req.url.path == "/job-frame":
+                return httpx.Response(200, content=b"camera jpeg",
+                                      headers={"Content-Type": "image/jpeg"})
+            incoming = parse(req.content)
+            reply = request()
+            reply.code = 0
+            if incoming.code == 5:
+                reply.groups.append(Group(2, [Attribute(0x21, b"job-id", struct.pack("!i", 42))]))
+            if incoming.code == 9:
+                reply.groups.append(Group(2, [
+                    Attribute(0x42, b"job-originating-user-name", owner.encode()),
+                    Attribute(0x23, b"job-state", struct.pack("!i", 4)),
+                ]))
+            if incoming.code == 6:
+                forwarded.append(incoming.document)
+            return httpx.Response(200, content=reply.encode())
+
+        settings = replace(GatewayConfig(), state_dir=str(tmp_path), job_camera=True, max_request_bytes=1024)
+        app = create_app(settings, verifier=Verifier(), transport=httpx.MockTransport(backend))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.post("/ipp/print", headers=print_headers, content=request(5).encode())).status_code == 200
+            assert (await client.get(CAMERA_FRAME_PATH, headers=headers)).status_code == 403
+            message = request(6)
+            message.replace(b"job-id", 0x21, struct.pack("!i", 42))
+            message.replace(b"last-document", 0x22, b"\x01")
+            message.document = b"first page bytes"
+
+            async def document():
+                encoded = message.encode()
+                yield encoded[:32]
+                yield encoded[32:]
+                gateway_has_prefix.set()
+                await finish_upload.wait()
+                yield b"x" * (1024 if overflow else 256)
+
+            upload = asyncio.create_task(client.post("/ipp/print", headers=print_headers, content=document()))
+            try:
+                await asyncio.wait_for(gateway_has_prefix.wait(), 2)
+                assert not forwarded
+                assert (await client.get(CAMERA_FRAME_PATH, headers=headers)).content == b"camera jpeg"
+            finally:
+                finish_upload.set()
+            assert (await upload).status_code == (413 if overflow else 200)
+            assert bool(forwarded) is not overflow
+            assert (await client.get(CAMERA_FRAME_PATH, headers=headers)).status_code == (403 if overflow else 200)
+
+    asyncio.run(scenario())
+
+
+def test_print_document_limit_excludes_ipp_attributes(environment, monkeypatch):
+    client, calls = environment
+    monkeypatch.setattr("hp_printer.gateway.MAX_DOCUMENT_BYTES", 32)
+    message = request(2)
+    message.document = b"x" * 32
+    assert parse(send(client, message).content).code == 0
+    assert len(calls) == 1
+
+    message.document += b"x"
+    result = parse(send(client, message).content)
+    assert result.code == 0x0408
+    assert len(calls) == 1

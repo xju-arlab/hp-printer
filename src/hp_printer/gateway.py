@@ -27,10 +27,11 @@ from .camera_access import (
     monitor_key,
 )
 from .campus_peer import CAMPUS_PATH, CAMPUS_SOCKET, enroll_peer, valid_key
-from .config import GatewayConfig
+from .config import MAX_DOCUMENT_BYTES, MAX_PRINT_REQUEST_BYTES, GatewayConfig
 from .ipp import (
     CREATE_OPERATIONS,
     JOB_OPERATIONS,
+    MAX_ATTRIBUTES,
     Attribute,
     IPPError,
     Message,
@@ -203,6 +204,29 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         except (httpx.HTTPError, IPPError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
 
+    async def read_print(req, begin_upload):
+        data = bytearray()
+        inspect_header = config.job_camera and bool(monitor_key(req.headers))
+        async with asyncio.timeout(120):
+            async for chunk in req.stream():
+                if len(data) + len(chunk) > min(config.max_request_bytes, MAX_PRINT_REQUEST_BYTES):
+                    raise HTTPException(413, "Print document limit is 50 MB")
+                data.extend(chunk)
+                if not inspect_header:
+                    continue
+                # The initial IPP attributes are small even when the document is large.
+                try:
+                    header = parse(bytes(data[:MAX_ATTRIBUTES]))
+                except IPPError:
+                    inspect_header = len(data) < MAX_ATTRIBUTES
+                    continue
+                if header.code != 0x0006 or header.values(b"last-document", 1) != [b"\x01"]:
+                    inspect_header = False
+                elif header.document:
+                    begin_upload(header.job_id())
+                    inspect_header = False
+        return bytes(data)
+
     @app.post("/ipp/print")
     async def print_request(req: Request):
         # Validate credentials before reading potentially large print documents.
@@ -212,80 +236,82 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             raise HTTPException(415, "IPP data required")
         if concurrency.locked():
             raise HTTPException(503, "Printer gateway busy; the request was not submitted")
+        device = monitor_key(req.headers)
         async with concurrency:
-            data = bytearray()
-            try:
-                async with asyncio.timeout(120):
-                    async for chunk in req.stream():
-                        if len(data) + len(chunk) > config.max_request_bytes:
-                            raise HTTPException(413, "Print request exceeds 80 MiB")
-                        data.extend(chunk)
-            except TimeoutError:
-                raise HTTPException(408, "Upload timed out before submission") from None
-            try:
-                incoming = parse(bytes(data))
-            except IPPError as exc:
-                raise HTTPException(400, str(exc)) from None
-            try:
-                prepare_request(incoming, "localhost:631", owner=owner)
-                job_id = incoming.job_id()
-                if incoming.code in JOB_OPERATIONS and not owners.owns(job_id, owner):
-                    return Response(response_error(incoming, 0x0406, "Job not found"), media_type="application/ipp")
-            except IPPError as exc:
-                return Response(response_error(incoming, 0x0400, str(exc)), media_type="application/ipp")
-            try:
-                if incoming.code in JOB_OPERATIONS:
-                    # Check the current CUPS owner as well as our ledger: a restored or
-                    # reset CUPS database could reuse a historical numeric job ID.
-                    import struct
+            with camera_access.document_upload(owner, device) as begin_upload:
+                try:
+                    data = await read_print(req, begin_upload)
+                except TimeoutError:
+                    raise HTTPException(408, "Upload timed out before submission") from None
+                return await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
 
-                    ownership = ipp_request(0x0009)
-                    ownership.replace(b"job-id", 0x21, struct.pack("!i", job_id))
-                    ownership.replace(b"requesting-user-name", 0x42, owner.encode())
-                    ownership.replace(b"requested-attributes", 0x44, b"job-originating-user-name")
-                    check = await req.app.state.http.post(config.cups_url, content=ownership.encode(), headers={"Content-Type": "application/ipp"})
-                    current = parse(check.content, allow_document=False)
-                    if check.status_code != 200 or current.code >= 0x0400 or current.values(b"job-originating-user-name") != [owner.encode()]:
-                        return Response(response_error(incoming, 0x0406, "Job not found"), media_type="application/ipp")
-                if incoming.code == 0x000A:
-                    attributes = incoming.values(b"requested-attributes", 1) or [b"all"]
-                    attributes = list(dict.fromkeys(attributes + [b"job-id", b"job-originating-user-name"]))
-                    incoming.replace(b"requested-attributes", 0x44, attributes[0])
-                    incoming.groups[0].attributes.extend(Attribute(0x44, b"", item) for item in attributes[1:])
-                # A failed or ambiguous POST is never retried by this gateway.
-                result = await req.app.state.http.post(
-                    config.cups_url, content=incoming.encode(),
-                    headers={"Content-Type": "application/ipp"},
-                )
-                if result.status_code != 200:
-                    raise HTTPException(502, "CUPS did not confirm the request; check the queue before retrying")
-                outgoing = parse(result.content, allow_document=False)
-            except (httpx.HTTPError, IPPError):
-                log.warning("CUPS response uncertain operation=%s owner=%s", incoming.code, owner)
-                raise HTTPException(502, "Print result is unknown; check the queue before retrying") from None
-            if outgoing.code < 0x0400 and incoming.code in CREATE_OPERATIONS:
-                new_id = outgoing.job_id()
-                if new_id:
-                    owners.record(new_id, owner)
-                    if config.job_camera:
-                        device = monitor_key(req.headers)
-                        camera_access.created(new_id, owner, device, incoming.code == 0x0002)
-                        camera_access.authorize_device(owner, device, claims.get("exp"))
-                    log.info("accepted job=%s owner=%s", new_id, owner)
-            if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
-                    and incoming.values(b"last-document", 1) == [b"\x01"]):
-                camera_access.document_sent(job_id, owner, monitor_key(req.headers))
+    async def submit_ipp(client, data, owner, device, expires):
+        try:
+            incoming = parse(data)
+            if len(incoming.document) > MAX_DOCUMENT_BYTES:
+                return Response(response_error(incoming, 0x0408, "Print document limit is 50 MB"),
+                                media_type="application/ipp")
+        except IPPError as exc:
+            raise HTTPException(400, str(exc)) from None
+        try:
+            prepare_request(incoming, "localhost:631", owner=owner)
+            job_id = incoming.job_id()
+            if incoming.code in JOB_OPERATIONS and not owners.owns(job_id, owner):
+                return Response(response_error(incoming, 0x0406, "Job not found"), media_type="application/ipp")
+        except IPPError as exc:
+            return Response(response_error(incoming, 0x0400, str(exc)), media_type="application/ipp")
+        try:
+            if incoming.code in JOB_OPERATIONS:
+                # Check the current CUPS owner as well as our ledger: a restored or
+                # reset CUPS database could reuse a historical numeric job ID.
+                import struct
+
+                ownership = ipp_request(0x0009)
+                ownership.replace(b"job-id", 0x21, struct.pack("!i", job_id))
+                ownership.replace(b"requesting-user-name", 0x42, owner.encode())
+                ownership.replace(b"requested-attributes", 0x44, b"job-originating-user-name")
+                check = await client.post(config.cups_url, content=ownership.encode(), headers={"Content-Type": "application/ipp"})
+                current = parse(check.content, allow_document=False)
+                if check.status_code != 200 or current.code >= 0x0400 or current.values(b"job-originating-user-name") != [owner.encode()]:
+                    return Response(response_error(incoming, 0x0406, "Job not found"), media_type="application/ipp")
             if incoming.code == 0x000A:
-                kept = []
-                for group in outgoing.groups:
-                    if group.tag != 2:
-                        kept.append(group)
-                        continue
-                    details = Message(outgoing.version, outgoing.code, outgoing.request_id, [group])
-                    job = details.job_id()
-                    if job and owners.owns(job, owner) and details.values(b"job-originating-user-name") == [owner.encode()]:
-                        kept.append(group)
-                outgoing.groups = kept
-            return Response(outgoing.encode(), media_type="application/ipp", headers={"Cache-Control": "no-store"})
+                attributes = incoming.values(b"requested-attributes", 1) or [b"all"]
+                attributes = list(dict.fromkeys(attributes + [b"job-id", b"job-originating-user-name"]))
+                incoming.replace(b"requested-attributes", 0x44, attributes[0])
+                incoming.groups[0].attributes.extend(Attribute(0x44, b"", item) for item in attributes[1:])
+            # A failed or ambiguous POST is never retried by this gateway.
+            result = await client.post(
+                config.cups_url, content=incoming.encode(),
+                headers={"Content-Type": "application/ipp"},
+            )
+            if result.status_code != 200:
+                raise HTTPException(502, "CUPS did not confirm the request; check the queue before retrying")
+            outgoing = parse(result.content, allow_document=False)
+        except (httpx.HTTPError, IPPError):
+            log.warning("CUPS response uncertain operation=%s owner=%s", incoming.code, owner)
+            raise HTTPException(502, "Print result is unknown; check the queue before retrying") from None
+        if outgoing.code < 0x0400 and incoming.code in CREATE_OPERATIONS:
+            new_id = outgoing.job_id()
+            if new_id:
+                owners.record(new_id, owner)
+                if config.job_camera:
+                    camera_access.created(new_id, owner, device, incoming.code == 0x0002)
+                    camera_access.authorize_device(owner, device, expires)
+                log.info("accepted job=%s owner=%s", new_id, owner)
+        if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
+                and incoming.values(b"last-document", 1) == [b"\x01"]):
+            camera_access.document_sent(job_id, owner, device)
+        if incoming.code == 0x000A:
+            kept = []
+            for group in outgoing.groups:
+                if group.tag != 2:
+                    kept.append(group)
+                    continue
+                details = Message(outgoing.version, outgoing.code, outgoing.request_id, [group])
+                job = details.job_id()
+                if job and owners.owns(job, owner) and details.values(b"job-originating-user-name") == [owner.encode()]:
+                    kept.append(group)
+            outgoing.groups = kept
+        return Response(outgoing.encode(), media_type="application/ipp", headers={"Cache-Control": "no-store"})
 
     return app

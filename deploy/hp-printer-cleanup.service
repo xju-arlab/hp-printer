@@ -1,0 +1,11 @@
+[Unit]
+Description=Prune old ICTHub printer releases
+ConditionPathIsSymbolicLink=/opt/hp-printer/current
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/hp-printer/current/scripts/prune-pi-releases.py
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/hp-printer/releases
