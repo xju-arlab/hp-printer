@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
@@ -45,7 +46,7 @@ public partial class MainWindow : Window
         Secondary.Visibility = Visibility.Visible;
         UsernamePanel.Visibility = PasswordPanel.Visibility = CodePanel.Visibility = EmailCodePanel.Visibility = Visibility.Collapsed;
         EmailPanel.Visibility = PasswordRepeatPanel.Visibility = RegistrationPasswordHint.Visibility = Visibility.Collapsed;
-        RegisterButton.Visibility = ResendButton.Visibility = Visibility.Collapsed;
+        RegisterButton.Visibility = ForgotPasswordButton.Visibility = ResendButton.Visibility = Visibility.Collapsed;
         UsernameLabel.Content = "账号或邮箱";
         Username.MaxLength = 254;
         SavedLogin.Visibility = DetailPanel.Visibility = Visibility.Collapsed;
@@ -83,7 +84,7 @@ public partial class MainWindow : Window
         changingInstallation = installation;
         Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = false;
         Username.IsEnabled = Password.IsEnabled = PasswordRepeat.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = false;
-        Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = false;
+        Email.IsEnabled = RegisterButton.IsEnabled = ForgotPasswordButton.IsEnabled = ResendButton.IsEnabled = false;
         ErrorText.Text = "";
         Progress.Visibility = Visibility.Visible;
         try { await action(); }
@@ -94,7 +95,7 @@ public partial class MainWindow : Window
             busy = changingInstallation = false;
             Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = true;
             Username.IsEnabled = Password.IsEnabled = PasswordRepeat.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = true;
-            Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = true;
+            Email.IsEnabled = RegisterButton.IsEnabled = ForgotPasswordButton.IsEnabled = ResendButton.IsEnabled = true;
             Progress.Visibility = Visibility.Collapsed;
             ProgressText.Text = "";
             FocusLoginInput();
@@ -177,6 +178,7 @@ public partial class MainWindow : Window
             case "password":
                 Page(next, "管理员密码", "请输入管理员账号密码。", "继续");
                 PasswordPanel.Visibility = Visibility.Visible;
+                ForgotPasswordButton.Visibility = Visibility.Visible;
                 break;
             case "code":
                 Page(next, "动态验证码(Authenticator)", "请输入认证器中的 6 位动态验证码。", "验证");
@@ -299,6 +301,18 @@ public partial class MainWindow : Window
         Email.Clear();
         ShowChallenge(await Send("start-registration"));
     });
+    private void ForgotPassword_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://auth.icthub.top/if/flow/icthub-recovery/") { UseShellExecute = true });
+        }
+        catch (Exception)
+        {
+            ErrorText.Text = "无法打开浏览器，请手动访问 https://auth.icthub.top/forgot-password 重置密码。";
+        }
+    }
+
     private async void Resend_Click(object sender, RoutedEventArgs e) =>
         await Execute(async () => ShowChallenge(await Send(
             stage == "email-code" ? "resend-login-code" : "resend-registration"
