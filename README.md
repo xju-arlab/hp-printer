@@ -9,7 +9,7 @@
 
 ## 下载与使用
 
-**[GitHub 下载](https://github.com/xju-arlab/hp-printer/releases/latest) · [GitCode 镜像](https://gitcode.com/xju-arlab/hp-printer/releases)**
+**[Windows 下载](https://github.com/xju-arlab/hp-printer/releases/latest) · [macOS 下载](https://github.com/xju-arlab/hp-printer/releases/tag/macos-v0.2.2) · [GitCode 镜像](https://gitcode.com/xju-arlab/hp-printer/releases)**
 
 1. 下载并运行 `ICTHubPrinterSetup.exe`。
 2. 登录账号并安装；新用户可在安装器注册、完成邮箱验证。

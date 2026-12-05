@@ -50,5 +50,5 @@ cp "$ROOT/macos/README.txt" "$STAGE/README.txt"
 rm -f "$OUT"
 hdiutil create -volname "ICTHub Printer" -srcfolder "$STAGE" -format UDZO -ov "$OUT" >/dev/null
 hdiutil verify "$OUT" >/dev/null
-shasum -a 256 "$OUT" > "$ROOT/dist/SHA256SUMS-macos.txt"
+(cd "$ROOT/dist" && shasum -a 256 "${OUT##*/}" > SHA256SUMS-macos.txt)
 printf 'Built %s\n' "$OUT"
