@@ -5,8 +5,39 @@ set -Eeuo pipefail
 # IPP-over-USB endpoint. Never touches a healthy printer.
 
 USB_ID="${PRINTER_USB_ID:-03f0:041b}"
+PRINTER_WIFI_IP="${PRINTER_WIFI_IP:-192.168.5.250}"
 ENV_FILE="/etc/hp-printer/printer-recovery.env"
 [[ -f "$ENV_FILE" ]] && source "$ENV_FILE"
+
+cdm_curl() {
+  local method="$1" path="$2" body="${3:-}"
+  local auth_args=()
+  if [[ -n "${PRINTER_ADMIN_PIN:-}" ]]; then
+    auth_args=(-u "admin:${PRINTER_ADMIN_PIN}")
+  fi
+  if [[ -n "$body" ]]; then
+    curl --noproxy '*' -ksS --max-time 6 -X "$method" "${auth_args[@]}" \
+      -H 'Content-Type: application/json' -d "$body" \
+      "https://${PRINTER_WIFI_IP}${path}"
+  else
+    curl --noproxy '*' -ksS --max-time 6 -X "$method" "${auth_args[@]}" \
+      "https://${PRINTER_WIFI_IP}${path}"
+  fi
+}
+
+if [[ "${1:-}" == "--tune-power" ]]; then
+  [[ -n "${PRINTER_ADMIN_PIN:-}" ]] || {
+    echo "Set PRINTER_ADMIN_PIN=<8-digit cartridge-door PIN> in $ENV_FILE first." >&2
+    exit 2
+  }
+  echo "Updating HP DeskJet 4900 power settings on ${PRINTER_WIFI_IP} (sleep=15m, autoShutdown=false)..."
+  cdm_curl PATCH /cdm/power/v1/configuration \
+    '{"sleepTimeout":15,"shutdownTimeoutInMinutes":240,"autoShutdownEnabled":"false","shutdownPrevention":"whenPortsAreActive"}'
+  echo
+  cdm_curl GET /cdm/power/v1/configuration
+  echo
+  exit 0
+fi
 
 ipp_usb_ready() {
   local code
@@ -39,12 +70,9 @@ for _ in $(seq 1 8); do
   fi
 done
 
-if [[ -n "${PRINTER_WIFI_IP:-}" ]]; then
-  echo "USB reset did not clear printer firmware; attempting EWS/CDM reboot via Wi-Fi ($PRINTER_WIFI_IP)..."
-  curl --noproxy '*' -ksS --max-time 5 -X PATCH \
-    -H 'Content-Type: application/json' \
-    -d '{"state":"pending","resetLevel":"reboot"}' \
-    "https://${PRINTER_WIFI_IP}/cdm/system/v1/reset" >/dev/null 2>&1 || true
+if [[ -n "${PRINTER_WIFI_IP:-}" && -n "${PRINTER_ADMIN_PIN:-}" ]]; then
+  echo "USB reset did not clear printer firmware; attempting CDM soft reboot via Wi-Fi ($PRINTER_WIFI_IP)..."
+  cdm_curl PATCH /cdm/reset/v1/systemReset '{"state":"pending","resetLevel":"reboot"}' >/dev/null 2>&1 || true
   for _ in $(seq 1 15); do
     sleep 3
     if ipp_usb_ready; then
