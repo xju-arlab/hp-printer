@@ -11,7 +11,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from . import __version__
-from .auth import AuthError, TokenVerifier, owner_key
+from .auth import SIGNING_KEY_REFRESH_SECONDS, AuthError, TokenVerifier, owner_key
 from .camera_access import (
     CAMERA_BATCH_PATH,
     CAMERA_FRAME_PATH,
@@ -45,7 +45,7 @@ from .ipp import (
 )
 from .status import PrinterStatus
 
-log = logging.getLogger("hp_printer.gateway")
+log = logging.getLogger("uvicorn.error.hp_printer.gateway")
 
 
 class JobOwners:
@@ -71,11 +71,24 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     state_dir = Path(config.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     owners = JobOwners(state_dir / "jobs.db")
+    warm_signing_keys = verifier is None
     verifier = verifier or TokenVerifier(config.issuer, config.client_id, config.required_group)
     concurrency = asyncio.Semaphore(4)
     printer_status = PrinterStatus(config.cups_url)
     camera_access = CameraAccess(config.cups_url)
     warming_tasks: set[asyncio.Task] = set()
+
+    async def refresh_signing_keys():
+        while True:
+            started = time.perf_counter()
+            try:
+                await asyncio.to_thread(verifier.refresh_signing_keys)
+            except AuthError:
+                log.warning("Printer signing key refresh failed; retrying in 20 seconds")
+                await asyncio.sleep(20)
+            else:
+                log.info("Printer signing keys refreshed in %.0f ms", (time.perf_counter() - started) * 1000)
+                await asyncio.sleep(SIGNING_KEY_REFRESH_SECONDS)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -83,9 +96,13 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             trust_env=False, transport=transport,
             timeout=httpx.Timeout(180, connect=5), follow_redirects=False,
         )
+        keys = asyncio.create_task(refresh_signing_keys()) if warm_signing_keys else None
         try:
             yield
         finally:
+            if keys is not None:
+                keys.cancel()
+                await asyncio.gather(keys, return_exceptions=True)
             for task in warming_tasks:
                 task.cancel()
             await asyncio.gather(*warming_tasks, return_exceptions=True)
@@ -268,7 +285,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 received = time.perf_counter()
                 response = await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
                 operation = int.from_bytes(data[2:4], "big")
-                if operation in (0x0002, 0x0006):
+                if operation in (0x0002, 0x0005, 0x0006):
                     log.info(
                         "Print submission op=0x%04x request_bytes=%d auth_ms=%.1f receive_ms=%.1f "
                         "cups_ms=%.1f ipp_result=0x%04x",

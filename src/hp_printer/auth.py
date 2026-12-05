@@ -13,6 +13,9 @@ import jwt
 from . import __version__
 from .config import CALLBACK_PORT, CLIENT_ID, ISSUER, REQUIRED_GROUP
 
+SIGNING_KEY_CACHE_SECONDS = 300
+SIGNING_KEY_REFRESH_SECONDS = 240
+
 
 class AuthError(ValueError):
     pass
@@ -26,9 +29,15 @@ class TokenVerifier:
         self.client_id = client_id
         self.required_group = required_group
         self.keys = jwt.PyJWKClient(
-            issuer + "jwks/", timeout=12, lifespan=300,
+            issuer + "jwks/", timeout=12, lifespan=SIGNING_KEY_CACHE_SECONDS,
             headers={"User-Agent": f"ICTHubPrinter/{__version__}", "Accept": "application/json"},
         )
+
+    def refresh_signing_keys(self):
+        try:
+            self.keys.get_signing_keys(refresh=True)
+        except (jwt.PyJWTError, OSError, ValueError) as exc:
+            raise AuthError("暂时无法获取 ICTHub 登录验证信息，请检查网络后重试。") from exc
 
     def verify(self, token: str, *, nonce: str | None = None) -> dict:
         if not token or len(token) > 32768:
