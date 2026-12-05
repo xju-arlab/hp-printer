@@ -22,9 +22,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18767:127.0.0.1:8766 pi4
 
 ## 内网直连
 
-Mac 自动检测树莓派有线地址 `192.168.5.200:8875`。同网可达时，打印、设备状态和任务直播都走此 HTTPS 地址。内网不可达时，客户端使用原有公网入口。两条路径汇入同一个打印网关，已经提交的任务可在换网后继续访问。同一份打印请求在结果不确定时不会自动重发。登录和令牌续期仍与 ICTHub 账号服务通信。
+Mac 自动检测树莓派有线地址 `192.168.5.200:8875`。只要当前网络能路由到这个地址并通过 HTTPS 校验，打印、设备状态和任务直播都走直连。这也适用于可访问树莓派的校园网和 VPN。直连不可达时，客户端使用原有公网入口。两条路径汇入同一个打印网关，已经提交的任务可在换网后继续访问。同一份打印请求在结果不确定时不会自动重发。登录和令牌续期仍与 ICTHub 账号服务通信。
 
-内网入口仅绑定树莓派有线地址，并限定来自实验室网段 `192.168.5.0/24` 的请求。Mac 只信任安装包内的专用 CA，账号令牌与文档在内网也通过 TLS 发送。不要把明文网关或摄像头的端口暴露给内网。
+直连入口仅绑定树莓派有线地址。来源由网络路由决定，打印网关会继续校验账号及每个设备的任务授权。Mac 只信任安装包内的专用 CA，账号令牌与文档通过 TLS 发送。不要把明文网关或摄像头的端口暴露给内网。
 
 在 Pi 上将发行版提供的 nginx 软件包解包到 `/opt/hp-printer/lan-runtime`，无需启动默认站点。把与 `src/hp_printer/printer-lan-ca.pem` 匹配、带 IP SAN `192.168.5.200` 的服务器证书和私钥放到 `/etc/hp-printer/lan/server.pem` 与 `server.key`。目录和私钥只允许 root 及打印服务的 `hp-printer` 组访问。保管好签发 CA 的私钥。更新服务器证书时可继续使用同一 CA，无需重新安装客户端。
 
@@ -34,6 +34,12 @@ sudo install -m 0644 deploy/hp-printer-lan.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now hp-printer-lan.service
 curl --cacert src/hp_printer/printer-lan-ca.pem https://192.168.5.200:8875/health
+```
+
+如果 Pi 启用了 UFW，允许可路由客户端访问这个 HTTPS 地址。规则限定目标 IP 和端口。
+
+```bash
+sudo ufw allow proto tcp from any to 192.168.5.200 port 8875 comment 'ICTHub printer HTTPS direct'
 ```
 
 ## 树莓派部署
