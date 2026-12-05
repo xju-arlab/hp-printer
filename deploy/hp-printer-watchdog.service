@@ -1,0 +1,7 @@
+[Unit]
+Description=Recover wedged HP DeskJet 4900 queue without waking idle printer
+After=cups.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/hp-printer/current/scripts/recover-usb-printer.sh --watchdog

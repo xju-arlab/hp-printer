@@ -198,7 +198,7 @@ def _install(monitor_source):
     uri = LOCAL_URL.replace("http://", "ipp://", 1)
     _admin_lpadmin([
         "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
-        "-o", "ColorModel=Gray", "-o", "printer-error-policy=abort-job",
+        "-o", "printer-error-policy=abort-job",
     ])
     _start_monitor(monitor_source)
     return {"stage": "installed", "route": route}

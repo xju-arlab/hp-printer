@@ -66,14 +66,22 @@ def decode(message):
     }
 
 
+DEFAULT_DEVICE_URL = "http://127.0.0.1:60000/ipp/print"
+
+
 class PrinterStatus:
-    def __init__(self, cups_url):
+    def __init__(self, cups_url, device_url=DEFAULT_DEVICE_URL):
         self.cups_url = cups_url
+        self.device_url = device_url
         self.lock = asyncio.Lock()
         self.checked_at = 0.0
         self.cached = None
         self.previous = {}
         self._active_uploads = 0
+
+    @property
+    def _single_usb_channel(self) -> bool:
+        return self.device_url == DEFAULT_DEVICE_URL
 
     def begin_upload(self):
         self._active_uploads += 1
@@ -120,15 +128,17 @@ class PrinterStatus:
                 self._active_uploads > 0
                 or (queue["reachable"] and (queue["state"] == "processing" or (queue.get("queuedJobCount") or 0) > 0))
             )
-            if printing:
-                # The DeskJet uses one IPP-over-USB interface. Give CUPS exclusive
-                # use while it sends pages or waits for the device's terminal state.
+            if printing and self._single_usb_channel:
+                # Single-interface IPP-over-USB: give CUPS exclusive use while printing.
                 device = {**self.last_reading("device"), "reachable": False,
                           "stale": True, "deferred": True}
             else:
-                device = await self.read_source(client, "device", "http://127.0.0.1:60000/ipp/print")
+                device = await self.read_source(client, "device", self.device_url)
+                if not device["reachable"] and not self._single_usb_channel and not printing:
+                    # Fall back to USB ipp-usb if the LAN Wi-Fi address is temporarily offline.
+                    device = await self.read_source(client, "device", DEFAULT_DEVICE_URL)
 
-            reported = queue if printing else device
+            reported = queue if (printing and (self._single_usb_channel or not device["reachable"])) else device
             self.cached = {
                 "schemaVersion": 1, "printerName": PRINTER_NAME, "model": "HP DeskJet 4900 series",
                 "checkedAt": timestamp(), "observedAt": device["observedAt"], "refreshAfterSeconds": 15,
@@ -140,7 +150,7 @@ class PrinterStatus:
                 "paperLabel": reported["paperLabel"] if reported["reachable"] else "暂不可读",
                 "supplies": device["supplies"], "suppliesApproximate": True,
                 "suppliesStale": device["stale"],
-                "source": "queue" if printing else "device", "device": device, "queue": queue,
+                "source": "queue" if reported is queue else "device", "device": device, "queue": queue,
                 "paperReportsDiffer": (
                     device["paperEmpty"] != queue["paperEmpty"]
                     if device["reachable"] and queue["reachable"]

@@ -26,6 +26,7 @@ class GatewayConfig:
     listen: str = "127.0.0.1"
     port: int = 8765
     cups_url: str = f"http://127.0.0.1:631{PRINTER_PATH}"
+    device_url: str = "http://127.0.0.1:60000/ipp/print"
     state_dir: str = "/var/lib/hp-printer"
     issuer: str = ISSUER
     client_id: str = CLIENT_ID

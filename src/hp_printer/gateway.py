@@ -44,7 +44,7 @@ from .ipp import (
 from .ipp import (
     request as ipp_request,
 )
-from .status import PrinterStatus
+from .status import DEFAULT_DEVICE_URL, PrinterStatus
 
 log = logging.getLogger("uvicorn.error.hp_printer.gateway")
 
@@ -82,9 +82,10 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     warm_signing_keys = verifier is None
     verifier = verifier or TokenVerifier(config.issuer, config.client_id, config.required_group)
     concurrency = asyncio.Semaphore(4)
-    printer_status = PrinterStatus(config.cups_url)
+    printer_status = PrinterStatus(config.cups_url, config.device_url)
     camera_access = CameraAccess(config.cups_url)
     warming_tasks: set[asyncio.Task] = set()
+    last_printer_wake = 0.0
 
     async def refresh_signing_keys():
         while True:
@@ -249,6 +250,29 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         warming_tasks.add(task)
         task.add_done_callback(warming_tasks.discard)
 
+    def wake_printer(client):
+        nonlocal last_printer_wake
+        # Only pre-wake multi-connection network IPP devices (never contend with single-interface USB).
+        if config.device_url == DEFAULT_DEVICE_URL:
+            return
+        now = time.monotonic()
+        if now - last_printer_wake < 5.0:
+            return
+        last_printer_wake = now
+
+        async def nudge():
+            try:
+                probe = ipp_request(0x000B, config.device_url.replace("http://", "ipp://", 1))
+                probe.replace(b"requested-attributes", 0x44, b"printer-state")
+                await client.post(config.device_url, content=probe.encode(),
+                                  headers={"Content-Type": "application/ipp"}, timeout=4)
+            except httpx.HTTPError:
+                pass
+
+        task = asyncio.create_task(nudge())
+        warming_tasks.add(task)
+        task.add_done_callback(warming_tasks.discard)
+
     async def read_print(req, begin_upload):
         data = bytearray()
         inspect_header = config.job_camera and bool(monitor_key(req.headers))
@@ -265,6 +289,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 except IPPError:
                     inspect_header = len(data) < MAX_ATTRIBUTES
                     continue
+                if header.code in (0x0002, 0x0004, 0x0005):
+                    wake_printer(req.app.state.http)
                 if header.code == 0x0002 and header.document:
                     warm_camera(req.app.state.http, time.monotonic())
                     inspect_header = False
@@ -323,6 +349,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         try:
             prepare_request(incoming, "localhost:631", owner=owner)
             job_id = incoming.job_id()
+            if incoming.code in (0x0002, 0x0004, 0x0005):
+                wake_printer(client)
             if incoming.code in JOB_OPERATIONS and not owners.owns(job_id, owner):
                 return Response(response_error(incoming, 0x0406, "Job not found"), media_type="application/ipp")
         except IPPError as exc:
