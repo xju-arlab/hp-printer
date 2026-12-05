@@ -40,19 +40,32 @@ struct MonitorJob: Identifiable, Equatable {
 
     private static let queueName = "icthub_hp_deskjet_4900"
 
-    private static func isQueuePaused() -> Bool {
-        guard let destination = cupsGetNamedDest(nil, queueName, nil) else { return false }
-        defer { cupsFreeDests(1, destination) }
-        let info = destination.pointee
-        guard let state = cupsGetOption("printer-state", info.num_options, info.options) else { return false }
-        return String(cString: state) == "5"
+    struct Queue {
+        struct Pause: Equatable {
+            let since: String
+            let pending: [Key]
+        }
+
+        let jobs: [MonitorJob]
+        let pause: Pause?
+        var paused: Bool { pause != nil }
     }
 
-    static func readQueue() -> (jobs: [MonitorJob], paused: Bool)? {
+    private static func pauseTime() -> String? {
+        guard let destination = cupsGetNamedDest(nil, queueName, nil) else { return nil }
+        defer { cupsFreeDests(1, destination) }
+        let info = destination.pointee
+        guard let state = cupsGetOption("printer-state", info.num_options, info.options),
+              String(cString: state) == "5" else { return nil }
+        return cupsGetOption("printer-state-change-time", info.num_options, info.options)
+            .map { String(cString: $0) } ?? ""
+    }
+
+    static func readQueue() -> Queue? {
         var pointer: UnsafeMutablePointer<cups_job_t>?
         let count = cupsGetJobs(&pointer, queueName, 1, CUPS_WHICHJOBS_ALL)
         guard count >= 0, cupsLastError().rawValue < 0x0400 else { return nil }
-        guard let pointer else { return ([], false) }
+        guard let pointer else { return Queue(jobs: [], pause: nil) }
         defer { cupsFreeJobs(count, pointer) }
         let jobs: [MonitorJob] = UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
             guard job.id > 0, job.creation_time > 0 else { return nil }
@@ -61,7 +74,10 @@ struct MonitorJob: Identifiable, Equatable {
                               name: name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
                               state: job.state.rawValue, completed: Int(job.completed_time))
         }
-        return (jobs, jobs.contains(where: \.outstanding) && isQueuePaused())
+        let pause = jobs.contains(where: \.outstanding) ? pauseTime().map {
+            Queue.Pause(since: $0, pending: jobs.filter { $0.state == 3 || $0.state == 6 }.map(\.id))
+        } : nil
+        return Queue(jobs: jobs, pause: pause)
     }
 
     static func cancel(_ key: Key) -> String? {
@@ -72,6 +88,49 @@ struct MonitorJob: Identifiable, Equatable {
         let status = cupsCancelJob2(nil, queueName, Int32(key.number), 0)
         if status.rawValue < 0x0400 { return nil }
         return "取消失败，请在系统打印队列查看任务"
+    }
+
+    static func failedUpload(in queue: Queue) -> Key? {
+        queue.pause?.pending.first(where: uploadFailed)
+    }
+
+    private static func uploadFailed(_ key: Key) -> Bool {
+        guard let request = ippNewRequest(IPP_OP_GET_JOB_ATTRIBUTES) else { return false }
+        ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "job-uri", nil,
+                     "ipp://localhost/jobs/\(key.number)")
+        ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_NAME, "requesting-user-name", nil, cupsUser())
+        guard let response = cupsDoRequest(nil, request, "/jobs/") else { return false }
+        defer { ippDelete(response) }
+        guard ippGetStatusCode(response).rawValue < 0x0400,
+              let reasons = ippFindAttribute(response, "job-state-reasons", IPP_TAG_KEYWORD),
+              ippContainsString(reasons, "printer-stopped") != 0,
+              let attribute = ippFindAttribute(response, "job-printer-state-message", IPP_TAG_TEXT),
+              let message = ippGetString(attribute, 0, nil) else { return false }
+        // An explicit backend stop can bypass the configured CUPS error policy.
+        return String(cString: message) == "Unable to add document to print job."
+    }
+
+    static func resumeQueue(skipping key: Key?, confirmedUploadFailure: Bool) -> String? {
+        guard let queue = readQueue() else { return "暂时无法读取打印队列" }
+        guard queue.paused else { return nil }
+        if let key {
+            if confirmedUploadFailure {
+                guard queue.pause?.pending.contains(key) == true, uploadFailed(key) else { return nil }
+            }
+            if let error = cancel(key) { return error }
+        }
+
+        guard let request = ippNewRequest(IPP_OP_RESUME_PRINTER) else {
+            return "暂时无法恢复队列"
+        }
+        ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nil,
+                     "ipp://localhost/printers/\(queueName)")
+        ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_NAME, "requesting-user-name", nil, cupsUser())
+        if let response = cupsDoRequest(nil, request, "/admin/") {
+            defer { ippDelete(response) }
+            if ippGetStatusCode(response).rawValue < 0x0400 { return nil }
+        }
+        return "恢复失败，请在系统打印队列继续"
     }
 }
 
@@ -114,7 +173,8 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     @Published private(set) var selected: MonitorJob.Key?
     @Published private(set) var queuePaused = false
     @Published private(set) var cancelling: Set<MonitorJob.Key> = []
-    @Published private(set) var cancellationMessage: String?
+    @Published private(set) var queueMessage: String?
+    @Published private(set) var restoringQueue = false
     @Published private(set) var telemetry: MonitorTelemetry?
 
     let camera = MonitorCamera()
@@ -126,6 +186,8 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private var advanceTask: Task<Void, Never>?
     private var pollTimer: Timer?
     private var readingJobs = false
+    private var checkedPause: MonitorJob.Queue.Pause?
+    private var clearedFailedUploads: Set<MonitorJob.Key> = []
     private var telemetryTask: Task<Void, Never>?
     private var lastTelemetryFetch = Date.distantPast
     private var panel: NSPanel?
@@ -151,11 +213,20 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         if !jobs.isEmpty { refreshTelemetry() }
         guard !readingJobs else { return }
         readingJobs = true
+        let checked = checkedPause
         Task { [weak self] in
-            let current = await Task.detached(priority: .utility) { MonitorJob.readQueue() }.value
+            let result = await Task.detached(priority: .utility) {
+                let queue = MonitorJob.readQueue()
+                let failed = queue.flatMap { $0.pause != checked ? MonitorJob.failedUpload(in: $0) : nil }
+                return (queue, failed)
+            }.value
             guard let self else { return }
             self.readingJobs = false
-            if let current { self.updateJobs(current.jobs, paused: current.paused) }
+            let (queue, failed) = result
+            guard let current = queue else { return }
+            self.checkedPause = current.pause
+            self.updateJobs(current.jobs, paused: current.paused)
+            if let failed { self.restoreQueue(skipping: failed, confirmedUploadFailure: true) }
         }
     }
 
@@ -163,7 +234,9 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         var byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
         for job in current where !dismissed.contains(job.id) &&
             (byID[job.id] != nil || job.id.created >= started || job.outstanding) {
-            byID[job.id] = job
+            byID[job.id] = job.state == 7 && clearedFailedUploads.contains(job.id)
+                ? MonitorJob(id: job.id, name: job.name, state: 8, completed: job.completed)
+                : job
         }
         let ordered = byID.values.sorted {
             ($0.id.created, $0.id.number) < ($1.id.created, $1.id.number)
@@ -262,19 +335,45 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     }
 
     func cancel(_ id: MonitorJob.Key) {
-        guard jobs.contains(where: { $0.id == id && $0.outstanding }), !cancelling.contains(id) else { return }
+        guard !restoringQueue, !cancelling.contains(id),
+              jobs.contains(where: { $0.id == id && $0.outstanding }) else { return }
         cancelling.insert(id)
-        cancellationMessage = nil
+        queueMessage = nil
         resizePanel()
         Task { [weak self] in
             let error = await Task.detached(priority: .userInitiated) { MonitorJob.cancel(id) }.value
             guard let self else { return }
             self.cancelling.remove(id)
             if self.jobs.contains(where: { $0.id == id }) {
-                self.cancellationMessage = error
+                self.queueMessage = error
                 self.resizePanel()
                 self.poll()
             }
+        }
+    }
+
+    func resumeQueue(skippingCurrent: Bool = false) {
+        guard let job, job.outstanding else { return }
+        restoreQueue(skipping: skippingCurrent ? job.id : nil)
+    }
+
+    private func restoreQueue(skipping key: MonitorJob.Key?, confirmedUploadFailure: Bool = false) {
+        guard queuePaused, !restoringQueue, cancelling.isEmpty else { return }
+        if confirmedUploadFailure, let key { clearedFailedUploads.insert(key) }
+        restoringQueue = true
+        queueMessage = nil
+        resizePanel()
+        Task { [weak self] in
+            let error = await Task.detached(priority: .userInitiated) {
+                MonitorJob.resumeQueue(skipping: key, confirmedUploadFailure: confirmedUploadFailure)
+            }.value
+            guard let self else { return }
+            self.restoringQueue = false
+            if self.job != nil {
+                self.queueMessage = error
+                self.resizePanel()
+            }
+            self.poll()
         }
     }
 
@@ -290,7 +389,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         panel?.orderOut(nil)
         jobs = []
         selected = nil
-        cancellationMessage = nil
+        queueMessage = nil
         telemetryTask?.cancel()
         telemetryTask = nil
         lastTelemetryFetch = .distantPast
@@ -311,7 +410,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
-            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: cancellationMessage != nil)),
+            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil)),
                                       styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
             window.contentView = content
@@ -343,7 +442,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func resizePanel() {
         guard let panel else { return }
-        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: cancellationMessage != nil)
+        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil)
         if panel.frame.size != size {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
         }

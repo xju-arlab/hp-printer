@@ -34,17 +34,18 @@ struct PrintMonitorView: View {
 
     var body: some View {
         let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil,
-                             showingMessage: controller.cancellationMessage != nil)
+                             showingMessage: controller.queueMessage != nil)
         VStack(alignment: .leading, spacing: 12) {
             header
             if let job = controller.job { taskCard(job) }
-            if let frame = camera.frame {
+            if controller.queuePaused && controller.job?.outstanding == true {
+                queueRecovery
+            } else if let frame = camera.frame {
                 cameraCard(frame)
             } else {
                 HStack(spacing: 7) {
                     Image(systemName: "video")
-                    Text(controller.queuePaused && controller.job?.outstanding == true
-                         ? "恢复打印后可查看画面" : camera.active ? camera.status : "暂无画面")
+                    Text(camera.active ? camera.status : "暂无画面")
                         .lineLimit(1)
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -53,7 +54,7 @@ struct PrintMonitorView: View {
             }
             telemetryCard
             if !controller.otherJobs.isEmpty { taskQueue }
-            if let message = controller.cancellationMessage {
+            if let message = controller.queueMessage {
                 Label(message, systemImage: "exclamationmark.circle")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(amber)
@@ -128,7 +129,7 @@ struct PrintMonitorView: View {
                         .font(.system(size: 11, weight: .medium)).monospacedDigit()
                         .foregroundStyle(mint)
                         .accessibilityLabel("已完成，\(job.completionDuration ?? "")")
-                } else if job.outstanding {
+                } else if job.outstanding && !paused {
                     cancelButton(job)
                 }
             }
@@ -138,6 +139,28 @@ struct PrintMonitorView: View {
         .frame(height: 73)
         .background(tint.opacity(job.state == 9 ? 0.11 : 0.065), in: RoundedRectangle(cornerRadius: 12))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: job.state)
+    }
+
+    private var queueRecovery: some View {
+        HStack(spacing: 10) {
+            Button {
+                controller.resumeQueue()
+            } label: {
+                Label("恢复队列", systemImage: "play.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accent)
+
+            Button("取消此任务并继续") {
+                controller.resumeQueue(skippingCurrent: true)
+            }
+            .buttonStyle(.bordered)
+            Spacer(minLength: 0)
+            if controller.restoringQueue { ProgressView().controlSize(.small) }
+        }
+        .controlSize(.small)
+        .disabled(controller.restoringQueue || !controller.cancelling.isEmpty)
+        .frame(height: 28)
     }
 
     private func cameraCard(_ frame: NSImage) -> some View {
@@ -294,7 +317,7 @@ struct PrintMonitorView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(waiting)
+        .disabled(waiting || controller.restoringQueue)
         .accessibilityLabel("取消任务 \(job.name)")
         .help("取消打印任务")
     }
