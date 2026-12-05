@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .camera_access import MAX_FRAME_BYTES
+from .camera_access import FRAME_TIME_HEADER, MAX_FRAME_BYTES
 from .config import GatewayConfig
 from .ipp import MAX_ATTRIBUTES, Attribute, IPPError, Message, parse, request
 
@@ -29,8 +29,9 @@ PRIVATE = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-or
 
 
 class OnDemandCapture:
-    def __init__(self, command, *, idle_seconds=5):
+    def __init__(self, command, *, prepare=None, idle_seconds=5):
         self.command = command
+        self.prepare = prepare
         self.idle_seconds = idle_seconds
         self.lock = asyncio.Lock()
         self.process = None
@@ -40,7 +41,23 @@ class OnDemandCapture:
         async with self.lock:
             self.last_request = time.monotonic()
             if self.process is None or self.process.returncode is not None:
+                if self.prepare:
+                    await self.configure_device()
                 self.process = await asyncio.create_subprocess_exec(*self.command)
+
+    async def configure_device(self):
+        try:
+            setup = await asyncio.create_subprocess_exec(*self.prepare)
+        except OSError:
+            log.warning("Cannot start camera frame-rate configuration")
+            return
+        try:
+            if await asyncio.wait_for(setup.wait(), timeout=2):
+                log.warning("Camera did not accept fixed frame cadence")
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                setup.kill()
+            await setup.wait()
 
     async def stop(self):
         if self.process is None or self.process.returncode is not None:
@@ -109,15 +126,19 @@ async def latest_completion(client: httpx.AsyncClient) -> tuple[int, int]:
     return latest
 
 
-async def get_camera_frame(client: httpx.AsyncClient) -> bytes:
+async def get_camera_frame(client: httpx.AsyncClient) -> tuple[bytes, int]:
     async with client.stream("GET", f"{CAPTURE_URL}/snapshot") as response:
         if (response.headers.get("X-UStreamer-Online") != "true"
                 or response.headers.get("Content-Type") != "image/jpeg"):
             raise ValueError("Camera has no live frame")
         image = await read_body(response, MAX_JPEG_BYTES)
+        try:
+            captured_at = int(float(response.headers["X-UStreamer-Grab-Timestamp"]) * 1_000_000_000)
+        except (KeyError, ValueError, OverflowError):
+            captured_at = time.monotonic_ns()
     if not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
         raise ValueError("Invalid camera JPEG")
-    return image
+    return image, captured_at
 
 
 def save_frame(destination: Path, frame: bytes) -> None:
@@ -136,7 +157,7 @@ async def capture_completed_job(client, tail, previous, *, now):
     if latest <= previous or latest[0] > now:
         return previous
     if now - latest[0] <= MAX_CAPTURE_AGE:
-        frame = await get_camera_frame(client)
+        frame, _ = await get_camera_frame(client)
         await asyncio.to_thread(save_frame, tail, frame)
     return latest
 
@@ -230,9 +251,10 @@ def create_camera_app(state_dir: Path, *, transport=None, capture=None):
         try:
             await capture.wake()
             async with asyncio.timeout(2):
-                frame = await get_camera_frame(req.app.state.http)
+                frame, captured_at = await get_camera_frame(req.app.state.http)
             if len(frame) <= MAX_FRAME_BYTES:
-                return Response(frame, media_type="image/jpeg", headers=PRIVATE)
+                return Response(frame, media_type="image/jpeg",
+                                headers={**PRIVATE, FRAME_TIME_HEADER: str(captured_at)})
         except (OSError, ValueError, httpx.HTTPError, TimeoutError):
             pass  # The client retries while its job remains active, including camera warm-up.
         return Response(status_code=503, headers=PRIVATE)

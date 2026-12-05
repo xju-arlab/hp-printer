@@ -12,15 +12,21 @@ final class MonitorCamera: ObservableObject {
         .appendingPathComponent("Library/Application Support/ICTHubPrinter/monitor.key")
     private let session = URLSession(configuration: .ephemeral)
     private var task: Task<Void, Never>?
+    private var latestFrame: Int64 = 0
+    private var lastSuccess = Date.distantPast
 
     func start() {
         guard task == nil else { return }
         active = true
         status = "连接摄像头…"
         task = Task { [weak self] in
-            while !Task.isCancelled {
-                let received = await self?.receiveFrame() ?? false
-                try? await Task.sleep(nanoseconds: received ? 500_000_000 : 1_500_000_000)
+            await withTaskGroup(of: Void.self) { requests in
+                for lane in 0..<2 {
+                    requests.addTask { [weak self] in
+                        if lane > 0 { try? await Task.sleep(nanoseconds: 170_000_000) }
+                        await self?.pollFrames()
+                    }
+                }
             }
         }
     }
@@ -29,7 +35,21 @@ final class MonitorCamera: ObservableObject {
         task?.cancel()
         task = nil
         active = false
-        if clear { frame = nil }
+        if clear {
+            frame = nil
+            latestFrame = 0
+            lastSuccess = .distantPast
+        }
+    }
+
+    private func pollFrames() async {
+        while !Task.isCancelled {
+            let started = ProcessInfo.processInfo.systemUptime
+            let received = await receiveFrame()
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            let wait = received ? max(0.02, 0.34 - elapsed) : 1.0
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        }
     }
 
     private func receiveFrame() async -> Bool {
@@ -46,9 +66,15 @@ final class MonitorCamera: ObservableObject {
            let http = response as? HTTPURLResponse, http.statusCode == 200,
            http.value(forHTTPHeaderField: "Content-Type") == "image/jpeg",
            let image = NSImage(data: data) {
-            frame = image
+            let stamp = http.value(forHTTPHeaderField: "X-ICTHub-Captured-At").flatMap(Int64.init)
+            if stamp.map({ $0 > latestFrame }) ?? true {
+                frame = image
+                if let stamp { latestFrame = stamp }
+                lastSuccess = Date()
+            }
             return true
         }
+        if Date().timeIntervalSince(lastSuccess) < 2 { return false }
         frame = nil
         switch (result?.1 as? HTTPURLResponse)?.statusCode {
         case 401: status = "请重新登录打印账号"

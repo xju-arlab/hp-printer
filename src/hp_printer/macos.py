@@ -29,7 +29,7 @@ from .config import (
 )
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import IPPError, parse, request
-from .macos_keychain import delete
+from .macos_keychain import delete, disallow_interaction
 from .macos_status import QUEUE_NAME, read_status
 
 LABEL = "top.icthub.printer.agent"
@@ -111,6 +111,16 @@ def _launchctl(*arguments):
     return _run(["/bin/launchctl", *arguments], timeout=20)
 
 
+def _bootstrap_gui_agent(plist: Path):
+    # launchd may still be releasing the previous service immediately after bootout.
+    for _ in range(8):
+        result = _launchctl("bootstrap", f"gui/{os.getuid()}", str(plist))
+        if result.returncode == 0:
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def _stop_agent():
     uid = os.getuid()
     _launchctl("bootout", f"gui/{uid}/{LABEL}")
@@ -130,6 +140,8 @@ def _start_agent():
         shutil.copy2(source, temporary)
         temporary.chmod(0o755)
         os.replace(temporary, BACKEND)
+    if _run([str(BACKEND), "--prepare-keychain"], timeout=180).returncode:
+        raise AuthError("请在安装时允许打印后台访问登录钥匙串。")
     AGENT_DIR.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         PLIST.unlink()
@@ -145,8 +157,7 @@ def _start_agent():
     PLIST.chmod(0o600)
     uid = os.getuid()
     _launchctl("bootout", f"gui/{uid}/{LABEL}")
-    loaded = _launchctl("bootstrap", f"gui/{uid}", str(PLIST))
-    if loaded.returncode:
+    if not _bootstrap_gui_agent(PLIST):
         raise RuntimeError("无法启动打印后台，请重新打开安装程序。")
     _launchctl("kickstart", "-k", f"gui/{uid}/{LABEL}")
     deadline = time.monotonic() + 20
@@ -191,15 +202,13 @@ def _start_monitor(source: Path):
     }
     MONITOR_PLIST.write_bytes(plistlib.dumps(document))
     MONITOR_PLIST.chmod(0o600)
-    loaded = _launchctl("bootstrap", f"gui/{os.getuid()}", str(MONITOR_PLIST))
-    if loaded.returncode:
+    if not _bootstrap_gui_agent(MONITOR_PLIST):
         raise RuntimeError("无法启动打印监看后台，请在本机图形会话中重新安装。")
 
 
 def _install():
     lan_available = _lan_available()
-    if not lan_available:
-        _authorize()
+    _authorize()
     _start_agent()
     uri = LOCAL_URL.replace("http://", "ipp://", 1)
     route = "lan" if lan_available else "remote"
@@ -229,6 +238,7 @@ def _uninstall():
 def _agent():
     import uvicorn
 
+    disallow_interaction()
     uvicorn.run(create_agent(job_camera=True), host="127.0.0.1", port=LOCAL_PORT, log_level="warning", access_log=False)
 
 
@@ -236,7 +246,14 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("command", nargs="?", choices=("status", "install", "login", "uninstall"))
     parser.add_argument("--agent", action="store_true")
+    parser.add_argument("--prepare-keychain", action="store_true")
     args = parser.parse_args()
+    if args.prepare_keychain:
+        try:
+            load_tokens()
+        except (OSError, ValueError):
+            raise SystemExit(1) from None
+        return
     if args.agent:
         _agent()
         return

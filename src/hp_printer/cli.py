@@ -41,6 +41,10 @@ def camera(
         device = os.environ.get("CAMERA_DEVICE")
         if not device:
             raise typer.BadParameter("CAMERA_DEVICE is required with --on-demand")
+        prepare = None
+        if os.environ.get("CAMERA_FIXED_FPS") == "1":
+            prepare = [os.environ.get("CAMERA_CONTROL_EXECUTABLE", "/usr/bin/v4l2-ctl"),
+                       "--device", device, "--set-ctrl", "exposure_dynamic_framerate=0"]
         capture = OnDemandCapture([
             os.environ.get("CAMERA_EXECUTABLE", "/usr/bin/ustreamer"),
             "--host=127.0.0.1", "--port=8767", f"--device={device}",
@@ -48,7 +52,7 @@ def camera(
             f"--resolution={os.environ.get('CAMERA_RESOLUTION', '1280x720')}",
             f"--desired-fps={os.environ.get('CAMERA_FPS', '5')}",
             f"--device-timeout={os.environ.get('CAMERA_DEVICE_TIMEOUT', '5')}",
-        ])
+        ], prepare=prepare)
 
     uvicorn.run(create_camera_app(state_dir, capture=capture), host="127.0.0.1", port=port,
                 access_log=False, proxy_headers=False)

@@ -12,6 +12,7 @@ from . import __version__
 from .auth import AuthError, TokenVerifier, owner_key
 from .camera_access import (
     CAMERA_FRAME_PATH,
+    FRAME_TIME_HEADER,
     LOCAL_CAMERA_FRAME,
     MAX_FRAME_BYTES,
     PRIVATE_FRAME,
@@ -122,7 +123,9 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                     if len(data) + len(chunk) > MAX_FRAME_BYTES:
                         return Response(status_code=502, headers=PRIVATE_FRAME)
                     data.extend(chunk)
-            return Response(bytes(data), media_type="image/jpeg", headers=PRIVATE_FRAME)
+                captured_at = frame.headers.get(FRAME_TIME_HEADER, "")
+            headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
+            return Response(bytes(data), media_type="image/jpeg", headers=headers)
         except (httpx.HTTPError, IPPError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
 

@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hp_printer.auth import AuthError, owner_key
-from hp_printer.camera_access import CAMERA_FRAME_PATH, MONITOR_HEADER
+from hp_printer.camera_access import CAMERA_FRAME_PATH, FRAME_TIME_HEADER, MONITOR_HEADER
 from hp_printer.config import ISSUER, GatewayConfig
 from hp_printer.gateway import JobOwners, create_app
 from hp_printer.ipp import Attribute, Group, parse, request
@@ -63,7 +63,8 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
         nonlocal captured
         if req.url.path == "/job-frame":
             captured += 1
-            return httpx.Response(200, content=b"camera jpeg", headers={"Content-Type": "image/jpeg"})
+            return httpx.Response(200, content=b"camera jpeg",
+                                  headers={"Content-Type": "image/jpeg", FRAME_TIME_HEADER: "123456"})
         incoming = parse(req.content)
         reply = request()
         reply.code = 0
@@ -105,6 +106,7 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
         live = client.get(CAMERA_FRAME_PATH, headers=headers())
         assert live.content == b"camera jpeg"
         assert live.headers["Cache-Control"] == "no-store"
+        assert live.headers[FRAME_TIME_HEADER] == "123456"
 
         state = 9
         assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403

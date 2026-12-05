@@ -12,7 +12,6 @@ struct MonitorJob: Identifiable, Equatable {
     let name: String
     let state: UInt32
     let completed: Int
-    let dailyNumber: Int
 
     var label: String {
         switch state {
@@ -29,6 +28,13 @@ struct MonitorJob: Identifiable, Equatable {
 
     var inProgress: Bool { state == 3 || state == 5 }
     var timestamp: Date { Date(timeIntervalSince1970: Double(completed > 0 ? completed : id.created)) }
+    var completionDuration: String? {
+        guard state == 9, completed >= id.created else { return nil }
+        let seconds = completed - id.created
+        if seconds >= 3600 { return "用时 \(seconds / 3600) 小时 \(seconds % 3600 / 60) 分" }
+        if seconds >= 60 { return "用时 \(seconds / 60) 分 \(seconds % 60) 秒" }
+        return "用时 \(seconds) 秒"
+    }
 
     static func readQueue() -> [MonitorJob]? {
         var pointer: UnsafeMutablePointer<cups_job_t>?
@@ -36,20 +42,12 @@ struct MonitorJob: Identifiable, Equatable {
         guard count >= 0, cupsLastError().rawValue < 0x0400 else { return nil }
         guard let pointer else { return [] }
         defer { cupsFreeJobs(count, pointer) }
-        let ordered = UnsafeBufferPointer(start: pointer, count: Int(count))
-            .filter { $0.id > 0 && $0.creation_time > 0 }
-            .sorted { ($0.creation_time, $0.id) < ($1.creation_time, $1.id) }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
-        var counts: [Date: Int] = [:]
-        return ordered.map { job in
-            let date = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(job.creation_time)))
-            let dailyNumber = counts[date, default: 0] + 1
-            counts[date] = dailyNumber
+        return UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
+            guard job.id > 0, job.creation_time > 0 else { return nil }
             let name = job.title.map { String(cString: $0) } ?? "未命名文档"
             return MonitorJob(id: Key(number: Int(job.id), created: Int(job.creation_time)),
                               name: name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                              state: job.state.rawValue, completed: Int(job.completed_time), dailyNumber: dailyNumber)
+                              state: job.state.rawValue, completed: Int(job.completed_time))
         }
     }
 }

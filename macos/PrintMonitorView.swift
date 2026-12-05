@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct PrintMonitorView: View {
-    static func size(for jobs: Int) -> CGSize { CGSize(width: 392, height: jobs > 1 ? 487 : 459) }
+    private static let width: CGFloat = 392
+    private static let padding: CGFloat = 17
+    private static let cameraHeight = (width - 2 * padding) * 3 / 4
+    static func size(for jobs: Int) -> CGSize { CGSize(width: width, height: cameraHeight + (jobs > 1 ? 287 : 259)) }
     private static let beijingTime: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
@@ -13,6 +16,7 @@ struct PrintMonitorView: View {
     @ObservedObject var camera: MonitorCamera
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @SwiftUI.State private var hoveringClose = false
 
     private var dark: Bool { colorScheme == .dark }
     private var background: Color { dark ? Color(red: 0.055, green: 0.080, blue: 0.112) : Color(red: 0.98, green: 0.99, blue: 1) }
@@ -32,7 +36,7 @@ struct PrintMonitorView: View {
             telemetryCard
             if controller.jobs.count > 1 { jobPicker }
         }
-        .padding(17)
+        .padding(Self.padding)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .foregroundStyle(.primary)
         .background(background, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
@@ -53,9 +57,11 @@ struct PrintMonitorView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .frame(width: 30, height: 30)
-                    .background(.primary.opacity(0.08), in: Circle())
+                    .background(.primary.opacity(hoveringClose ? 0.10 : 0), in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .onHover { hoveringClose = $0 }
             .accessibilityLabel("关闭打印监看")
             .help("关闭")
         }
@@ -87,11 +93,14 @@ struct PrintMonitorView: View {
                     .accessibilityAddTraits(.updatesFrequently)
                 Text(job.name.isEmpty ? "未命名文档" : job.name)
                     .font(.system(size: 12)).foregroundStyle(secondary).lineLimit(1).truncationMode(.middle)
-                Text("北京时间 \(Self.beijingTime.string(from: job.timestamp))")
+                Text(Self.beijingTime.string(from: job.timestamp))
                     .font(.system(size: 10)).monospacedDigit().foregroundStyle(secondary)
+                    .accessibilityLabel("北京时间 \(Self.beijingTime.string(from: job.timestamp))")
             }
             Spacer(minLength: 0)
-            Text("今日第 \(job.dailyNumber) 项").font(.system(size: 11)).foregroundStyle(secondary)
+            if let duration = job.completionDuration {
+                Text(duration).font(.system(size: 11)).foregroundStyle(secondary).fixedSize()
+            }
         }
         .padding(11)
         .frame(height: 73)
@@ -103,8 +112,8 @@ struct PrintMonitorView: View {
         ZStack(alignment: .topLeading) {
             Color.black.opacity(dark ? 0.53 : 0.88)
             if let frame = camera.frame {
-                Image(nsImage: frame).resizable().interpolation(.medium).scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Image(nsImage: frame).resizable().interpolation(.medium).scaledToFill()
+                    .frame(width: Self.width - 2 * Self.padding, height: Self.cameraHeight)
                     .accessibilityLabel("出纸口实时画面")
             } else {
                 VStack(spacing: 8) {
@@ -123,7 +132,7 @@ struct PrintMonitorView: View {
                     .accessibilityLabel(camera.active ? "实时画面" : "最后画面")
             }
         }
-        .frame(height: 200)
+        .frame(height: Self.cameraHeight)
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
@@ -184,7 +193,7 @@ struct PrintMonitorView: View {
             Spacer()
             Menu {
                 ForEach(controller.jobs) { job in
-                    Button("第 \(job.dailyNumber) 项 · \(job.label) · \(job.name)") { controller.select(job.id) }
+                    Button("\(job.label) · \(job.name)") { controller.select(job.id) }
                 }
             } label: { Text("切换任务") }
                 .menuStyle(.borderlessButton)

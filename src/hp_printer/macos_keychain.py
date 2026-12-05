@@ -94,6 +94,14 @@ def read() -> bytes:
         keychain.cf.CFRelease(result)
 
 
+def disallow_interaction():
+    security = Keychain().security
+    configure = security.SecKeychainSetUserInteractionAllowed
+    configure.argtypes = [ctypes.c_bool]
+    configure.restype = ctypes.c_int32
+    Keychain.check(configure(False))
+
+
 def write(data: bytes):
     keychain = Keychain()
     with keychain.dictionary(data=data) as item:

@@ -14,7 +14,13 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from . import __version__
 from .auth import AuthError, refresh_tokens
-from .camera_access import CAMERA_FRAME_PATH, MONITOR_HEADER, PRIVATE_FRAME, monitor_key
+from .camera_access import (
+    CAMERA_FRAME_PATH,
+    FRAME_TIME_HEADER,
+    MONITOR_HEADER,
+    PRIVATE_FRAME,
+    monitor_key,
+)
 from .config import CUPS_UUID, LAN_URL, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import (
@@ -157,7 +163,9 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         if reply.status_code != 200 or reply.headers.get("Content-Type") != "image/jpeg":
             return Response(status_code=reply.status_code if reply.status_code >= 400 else 502,
                             headers=PRIVATE_FRAME)
-        return Response(reply.content, media_type="image/jpeg", headers=PRIVATE_FRAME)
+        captured_at = reply.headers.get(FRAME_TIME_HEADER, "")
+        headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
+        return Response(reply.content, media_type="image/jpeg", headers=headers)
 
     @app.get(PRINTER_PATH)
     @app.get(PRINTER_PATH.lower())

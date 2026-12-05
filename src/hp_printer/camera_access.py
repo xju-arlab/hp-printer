@@ -7,6 +7,7 @@ import time
 from .ipp import Attribute, parse, request
 
 MONITOR_HEADER = "X-ICTHub-Print-Monitor"
+FRAME_TIME_HEADER = "X-ICTHub-Captured-At"
 CAMERA_FRAME_PATH = "/v1/print-camera/frame"
 LOCAL_CAMERA_FRAME = "http://127.0.0.1:8766/job-frame"
 PRIVATE_FRAME = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
