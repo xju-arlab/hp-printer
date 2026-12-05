@@ -142,6 +142,28 @@ def stop_agent():
         time.sleep(0.2)
 
 
+def stop_monitor():
+    gui_destination = str(app_dir() / "ICTHubPrinterSetup.exe")
+    powershell(
+        "$monitors=@(Get-CimInstance Win32_Process -Filter \"Name='ICTHubPrinterSetup.exe'\" | Where-Object { "
+        f"$_.ExecutablePath -eq {psquote(gui_destination)} -and $_.CommandLine -match ' monitor(?: |$)'"
+        "}); foreach($item in $monitors){Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue}; "
+        "foreach($item in $monitors){Wait-Process -Id $item.ProcessId -Timeout 8 -ErrorAction SilentlyContinue}"
+    )
+
+
+def start_monitor(gui_executable: Path):
+    if not gui_executable.is_file():
+        return
+    subprocess.Popen(
+        [str(gui_executable), "monitor"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def shortcut(path: Path, executable: str, arguments: str = ""):
     path.parent.mkdir(parents=True, exist_ok=True)
     powershell(
@@ -221,6 +243,8 @@ def _install(*, gui_path: str | None = None):
         gui_source = Path(gui_path).resolve(strict=True)
         if gui_source.suffix.lower() != ".exe" or not gui_source.is_file():
             raise RuntimeError("安装程序路径无效，请重新下载安装包。")
+        if gui_source.resolve() != gui_destination.resolve() and not same_file_content(gui_source, gui_destination):
+            stop_monitor()
         replace_executable(gui_source, gui_destination)
     print("正在安装打印后台…", flush=True)
     destination = directory / "ICTHubPrinter.exe"
@@ -267,9 +291,14 @@ def _install(*, gui_path: str | None = None):
     settings.update({"port_name": printer["PortName"], "version": __version__, "printer_name": PRINTER_NAME})
     write_settings(settings)
     startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/ICTHub Printer.lnk"
-    start_script = f"Start-Process -WindowStyle Hidden -FilePath {psquote(str(destination))} -ArgumentList agent"
+    start_parts = [f"Start-Process -WindowStyle Hidden -FilePath {psquote(str(destination))} -ArgumentList agent"]
+    if gui_destination.is_file():
+        start_parts.append(f"Start-Process -FilePath {psquote(str(gui_destination))} -ArgumentList monitor")
+    start_script = "; ".join(start_parts)
     args = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + base64.b64encode(start_script.encode("utf-16le")).decode()
     shortcut(startup, str(Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"), args)
+    if gui_destination.is_file():
+        start_monitor(gui_destination)
     menu = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/ICTHub Printer"
     interface = gui_destination if gui_path else destination
     shortcut(menu / "登录打印机.lnk", str(interface), "login")
@@ -305,6 +334,7 @@ def _uninstall():
             if "0x80070005" not in str(exc):
                 raise
             elevated_powershell(configuration)
+    stop_monitor()
     stop_agent()
     startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/ICTHub Printer.lnk"
     startup.unlink(missing_ok=True)
@@ -318,7 +348,7 @@ def _uninstall():
     except FileNotFoundError:
         pass
     directory = app_dir().resolve()
-    names = ["credentials.dpapi", "settings.json", "routes.json", "agent.pid"]
+    names = ["credentials.dpapi", "settings.json", "routes.json", "agent.pid", "monitor.key", "campus-device.key", "campus-device.json"]
     for name in names:
         (directory / name).unlink(missing_ok=True)
     # Only this application's known executable is deleted, never recursive directory removal.
@@ -360,7 +390,7 @@ def agent():
     logger.addHandler(handler)
     (directory / "agent.pid").write_text(str(os.getpid()))
     try:
-        uvicorn.run(create_agent(), host="127.0.0.1", port=LOCAL_PORT, access_log=False, proxy_headers=False, log_config=None)
+        uvicorn.run(create_agent(job_camera=True), host="127.0.0.1", port=LOCAL_PORT, access_log=False, proxy_headers=False, log_config=None)
     finally:
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel.CloseHandle(mutex)

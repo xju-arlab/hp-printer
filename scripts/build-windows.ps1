@@ -13,7 +13,7 @@ if ($LASTEXITCODE -ne 0) { throw 'uv sync failed' }
 $python = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts\python.exe'
 $work = Join-Path $env:LOCALAPPDATA 'ICTHubPrinterBuild\work'
 $payload = Join-Path $work 'payload'
-& $python -m PyInstaller --noconfirm --clean --onefile --name ICTHubPrinter --paths src --collect-submodules uvicorn --collect-submodules hp_printer --distpath $payload --workpath $work --specpath $work src/hp_printer/windows_entry.py
+& $python -m PyInstaller --noconfirm --clean --onefile --name ICTHubPrinter --paths src --add-data "$repo\src\hp_printer\printer-lan-ca.pem;hp_printer" --collect-submodules uvicorn --collect-submodules hp_printer --distpath $payload --workpath $work --specpath $work src/hp_printer/windows_entry.py
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 $backend = Join-Path $payload 'ICTHubPrinter.exe'
 $project = Join-Path $repo 'windows/ICTHubPrinter.Setup/ICTHubPrinter.Setup.csproj'
