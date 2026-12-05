@@ -18,6 +18,7 @@ cd "$ROOT"
 uv sync --locked --python 3.12 --group build
 uv run --locked --python 3.12 pyinstaller --noconfirm --clean --onefile \
   --name ICTHubPrinterBackend --paths src \
+  --add-data "$ROOT/src/hp_printer/printer-lan-ca.pem:hp_printer" \
   --collect-submodules uvicorn --collect-submodules hp_printer \
   --distpath "$WORK/backend" --workpath "$WORK/pyinstaller" \
   --specpath "$WORK" src/hp_printer/macos_entry.py

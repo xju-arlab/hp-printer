@@ -9,7 +9,7 @@ from datetime import datetime
 
 import httpx
 
-from .config import LOCAL_PORT, LOCAL_URL, PUBLIC_URL
+from .config import LOCAL_PORT, LOCAL_URL
 from .ipp import Attribute, IPPError, Message, parse, request
 
 QUEUE_NAME = "icthub_hp_deskjet_4900"
@@ -107,7 +107,7 @@ def read_connection():
 
 def read_device():
     try:
-        response = httpx.get(PUBLIC_URL + "/v1/status", timeout=6, trust_env=False)
+        response = httpx.get(f"http://127.0.0.1:{LOCAL_PORT}/v1/status", timeout=6, trust_env=False)
         response.raise_for_status()
         data = response.json()
         # Do not present an old proxy/cache response as a current physical reading.

@@ -10,13 +10,18 @@ from tempfile import NamedTemporaryFile
 
 import httpx
 import jwt
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from . import __version__
 from .auth import AuthError, refresh_tokens
 from .camera_access import (
+    CAMERA_BATCH_PATH,
     CAMERA_FRAME_PATH,
     FRAME_TIME_HEADER,
+    MAX_BATCH_BYTES,
+    MAX_BATCH_FRAMES,
+    MAX_BUFFERED_BATCH_FRAMES,
+    MAX_FRAME_CURSOR,
     MONITOR_HEADER,
     PRIVATE_FRAME,
     monitor_key,
@@ -32,6 +37,7 @@ from .ipp import (
     response_error,
     rewrite_response,
 )
+from .lan import LAN_GATEWAY_URL, lan_transports
 
 log = logging.getLogger("hp_printer.agent")
 
@@ -105,7 +111,41 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
     semaphore = asyncio.Semaphore(2)
     status = {"route": "unknown", "loginRequired": False}
     camera_key = secrets.token_urlsafe(32) if job_camera else ""
-    camera_probe = {"checked": float("-inf"), "available": False}
+    lan_available = False
+    lan_probed_at = float("-inf")
+    lan_probe = asyncio.Lock()
+
+    def mark_lan(available):
+        nonlocal lan_available, lan_probed_at
+        lan_available = available
+        lan_probed_at = time.monotonic()
+
+    async def use_lan(client):
+        if not job_camera or routing.remote_only():
+            return False
+        async with lan_probe:
+            if time.monotonic() - lan_probed_at >= (10 if lan_available else 5):
+                try:
+                    probe = await client.get(LAN_GATEWAY_URL + "/health", timeout=1.2)
+                    result = probe.json()
+                    mark_lan(probe.status_code == 200 and result.get("service") == "hp-printer"
+                             and result.get("jobCamera") is True)
+                except (httpx.HTTPError, ValueError, AttributeError):
+                    mark_lan(False)
+        return lan_available
+
+    async def gateway_request(client, method, path, **kwargs):
+        if await use_lan(client):
+            try:
+                return "lan", await client.request(method, LAN_GATEWAY_URL + path, **kwargs)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                # The upstream did not receive this request.
+                mark_lan(False)
+            except httpx.TransportError:
+                mark_lan(False)
+                if method != "GET":
+                    raise  # A print may already have been submitted.
+        return "remote", await client.request(method, PUBLIC_URL + path, **kwargs)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -118,20 +158,11 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                     pending.replace(directory / "monitor.key")
                 finally:
                     pending.unlink(missing_ok=True)
+        mounts = lan_transports(asynchronous=True) if job_camera else None
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(180, connect=10),
-                                     follow_redirects=False) as client:
+                                     mounts=mounts, follow_redirects=False) as client:
             app.state.http = client
             yield
-
-    async def gateway_supports_camera(client):
-        if time.monotonic() - camera_probe["checked"] >= 30:
-            try:
-                response = await client.get(PUBLIC_URL + "/health", timeout=2)
-                camera_probe["available"] = response.status_code == 200 and response.json().get("jobCamera") is True
-            except (httpx.HTTPError, ValueError, AttributeError):
-                camera_probe["available"] = False
-            camera_probe["checked"] = time.monotonic()
-        return camera_probe["available"]
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -149,15 +180,28 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
     def health():
         return {"service": "icthub-printer-agent", "version": __version__, **status}
 
+    @app.get("/v1/status")
+    async def device_status(req: Request):
+        try:
+            _, reply = await gateway_request(req.app.state.http, "GET", "/v1/status", timeout=5)
+            reply.raise_for_status()
+            return Response(reply.content, media_type="application/json", headers=PRIVATE_FRAME)
+        except httpx.HTTPError:
+            return Response(status_code=503, headers=PRIVATE_FRAME)
+
+    def monitor_authorized(req):
+        return bool(camera_key) and secrets.compare_digest(camera_key, monitor_key(req.headers))
+
     @app.get(CAMERA_FRAME_PATH)
     async def job_frame(req: Request):
-        if not camera_key or not secrets.compare_digest(camera_key, monitor_key(req.headers)):
+        if not monitor_authorized(req):
             return Response(status_code=403, headers=PRIVATE_FRAME)
         try:
             token = await credentials.access_token()
-            reply = await req.app.state.http.get(PUBLIC_URL + CAMERA_FRAME_PATH, timeout=5,
-                                                 headers={"Authorization": "Bearer " + token,
-                                                          MONITOR_HEADER: camera_key})
+            _, reply = await gateway_request(
+                req.app.state.http, "GET", CAMERA_FRAME_PATH, timeout=5,
+                headers={"Authorization": "Bearer " + token, MONITOR_HEADER: camera_key},
+            )
         except (httpx.HTTPError, AuthError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
         if reply.status_code != 200 or reply.headers.get("Content-Type") != "image/jpeg":
@@ -166,6 +210,31 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         captured_at = reply.headers.get(FRAME_TIME_HEADER, "")
         headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
         return Response(reply.content, media_type="image/jpeg", headers=headers)
+
+    @app.get(CAMERA_BATCH_PATH)
+    async def job_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR),
+                        limit: int = Query(MAX_BATCH_FRAMES, ge=1, le=MAX_BUFFERED_BATCH_FRAMES)):
+        if not monitor_authorized(req):
+            return Response(status_code=403, headers=PRIVATE_FRAME)
+        client = req.app.state.http
+        if await use_lan(client):
+            params = {"limit": limit}
+            if after is not None:
+                params["after"] = after
+            try:
+                reply = await client.get(LAN_GATEWAY_URL + CAMERA_BATCH_PATH, params=params, timeout=5,
+                                         headers={MONITOR_HEADER: camera_key})
+                if reply.status_code == 200 and (
+                    reply.headers.get("Content-Type") != "application/octet-stream"
+                    or len(reply.content) > MAX_BATCH_BYTES
+                ):
+                    return Response(status_code=502, headers=PRIVATE_FRAME)
+                return Response(reply.content, status_code=reply.status_code,
+                                media_type=reply.headers.get("Content-Type"), headers=PRIVATE_FRAME)
+            except httpx.TransportError:
+                mark_lan(False)
+        # Let the native Mac client retain its direct HTTP/2 public connection.
+        return Response(status_code=204, headers={**PRIVATE_FRAME, "X-ICTHub-Camera-Route": "public"})
 
     @app.get(PRINTER_PATH)
     @app.get(PRINTER_PATH.lower())
@@ -189,29 +258,31 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 job_id = incoming.job_id()
             except IPPError as exc:
                 raise HTTPException(400, str(exc)) from None
-            route = await routing.route(req.app.state.http, job_id)
-            token = None
-            if (camera_key and route == "lan" and incoming.code in CREATE_OPERATIONS
-                    and await gateway_supports_camera(req.app.state.http)):
-                try:
-                    token = await credentials.access_token()
-                    route = "remote"
-                except AuthError:
-                    pass  # The normal LAN queue is available without a camera grant.
-            status["route"] = route
+            client = req.app.state.http
+            # Old Mac jobs pinned to raw CUPS must stay there. New Mac jobs
+            # share the authenticated job ledger on both gateway transports.
+            direct_cups = (routing.pins.get(str(job_id)) == "lan") if job_camera else (
+                await routing.route(client, job_id) == "lan"
+            )
             headers = {"Content-Type": "application/ipp"}
-            if route == "remote":
+            if not direct_cups:
                 try:
-                    headers["Authorization"] = "Bearer " + (token or await credentials.access_token())
+                    headers["Authorization"] = "Bearer " + await credentials.access_token()
                     if camera_key:
                         headers[MONITOR_HEADER] = camera_key
                     status["loginRequired"] = False
                 except AuthError:
                     status["loginRequired"] = True
-                    return Response(response_error(incoming, 0x0403, "Run ICTHub Printer to sign in again"), media_type="application/ipp")
-            target = LAN_URL if route == "lan" else PUBLIC_URL + "/ipp/print"
+                    return Response(response_error(incoming, 0x0403, "Run ICTHub Printer to sign in again"),
+                                    media_type="application/ipp")
             try:
-                response = await req.app.state.http.post(target, content=incoming.encode(), headers=headers)
+                if direct_cups:
+                    route, response = "lan", await client.post(LAN_URL, content=incoming.encode(), headers=headers)
+                else:
+                    route, response = await gateway_request(
+                        client, "POST", "/ipp/print", content=incoming.encode(), headers=headers,
+                    )
+                status["route"] = route
                 if response.status_code == 401:
                     status["loginRequired"] = True
                     return Response(response_error(incoming, 0x0403, "ICTHub authorization expired"), media_type="application/ipp")
@@ -219,12 +290,12 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                     raise httpx.HTTPError("Upstream rejected request")
                 outgoing = parse(response.content, allow_document=False)
             except (httpx.HTTPError, IPPError):
-                log.warning("Request outcome uncertain route=%s operation=%s", route, incoming.code)
+                log.warning("Request outcome uncertain operation=%s", incoming.code)
                 return Response(response_error(incoming, 0x0500, "Print result unknown; inspect queue before retrying"), media_type="application/ipp")
             if outgoing.code < 0x400 and incoming.code in CREATE_OPERATIONS:
                 new_id = outgoing.job_id()
                 if new_id:
-                    routing.pin(new_id, route)
+                    routing.pin(new_id, "lan" if direct_cups else "remote")
                     log.info("accepted job=%s route=%s", new_id, route)
             rewrite_response(outgoing, f"127.0.0.1:{LOCAL_PORT}")
             return Response(outgoing.encode(), media_type="application/ipp")

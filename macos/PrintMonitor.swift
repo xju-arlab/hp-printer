@@ -26,6 +26,7 @@ struct MonitorJob: Identifiable, Equatable {
         }
     }
 
+    var outstanding: Bool { (3...6).contains(state) }
     var inProgress: Bool { state == 3 || state == 5 }
     var timestamp: Date { Date(timeIntervalSince1970: Double(completed > 0 ? completed : id.created)) }
     var completionDuration: String? {
@@ -70,7 +71,7 @@ struct MonitorTelemetry: Decodable {
     let checkedAt: Date
 
     static func read() async -> Self? {
-        let url = URL(string: "https://hp.icthub.top/v1/status")!
+        let url = URL(string: "http://127.0.0.1:18765/v1/status")!
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -94,6 +95,9 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     let camera = MonitorCamera()
     private let started = Int(Date().timeIntervalSince1970)
     private var dismissed: Set<MonitorJob.Key> = []
+    private var presented: Set<MonitorJob.Key> = []
+    private var revealTask: Task<Void, Never>?
+    private var advanceTask: Task<Void, Never>?
     private var pollTimer: Timer?
     private var readingJobs = false
     private var telemetryTask: Task<Void, Never>?
@@ -102,12 +106,18 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private var appearance = MonitorAppearance.system
 
     var job: MonitorJob? { jobs.first { $0.id == selected } }
+    var otherJobs: [MonitorJob] { jobs.filter { $0.id != selected } }
+    var canReviewQueue: Bool { !jobs.contains(where: \.outstanding) && nextJob == nil }
+    private var nextJob: MonitorJob? { jobs.first { !presented.contains($0.id) } }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        refreshTelemetry()
         poll()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     private func poll() {
@@ -123,55 +133,98 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         }
     }
 
-    private func updateJobs(_ current: [MonitorJob]) {
+    func updateJobs(_ current: [MonitorJob]) {
         var byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
-        let known = Set(byID.keys)
-        let noticed = current.filter { $0.id.created >= started && !dismissed.contains($0.id) }
-        for job in noticed { byID[job.id] = job }
-        let ordered = byID.values.sorted {
-            ($0.id.created, $0.id.number) > ($1.id.created, $1.id.number)
+        for job in current where !dismissed.contains(job.id) &&
+            (byID[job.id] != nil || job.id.created >= started || job.outstanding) {
+            byID[job.id] = job
         }
-        guard let newest = ordered.first, ordered != jobs else { return }
-        let newJob = ordered.first { !known.contains($0.id) }
+        let ordered = byID.values.sorted {
+            ($0.id.created, $0.id.number) < ($1.id.created, $1.id.number)
+        }
+        guard ordered != jobs else { return }
         jobs = ordered
         resizePanel()
-        if let newJob {
-            camera.stop()
-            selected = newJob.id
-            showPanel()
-        } else if selected == nil {
-            selected = newest.id
+        if selected == nil, let nextJob { focus(nextJob) }
+        guard let job else { return }
+        if job.outstanding {
+            advanceTask?.cancel()
+            advanceTask = nil
+            if !camera.active { startCamera(for: job.id) }
+        } else {
+            camera.stop(clear: false)
+            reveal(job.id)
+            scheduleAdvance(after: job.id)
         }
-        updateCamera()
     }
 
-    private func updateCamera() {
-        if let job, (3...6).contains(job.state) { camera.start() }
-        else { camera.stop(clear: false) }
+    private func startCamera(for id: MonitorJob.Key) {
+        camera.start { [weak self] in self?.reveal(id) }
+    }
+
+    private func focus(_ job: MonitorJob) {
+        advanceTask?.cancel()
+        advanceTask = nil
+        revealTask?.cancel()
+        revealTask = nil
+        camera.stop()
+        presented.insert(job.id)
+        selected = job.id
+        if job.outstanding {
+            startCamera(for: job.id)
+            if panel?.isVisible != true {
+                refreshTelemetry()
+                preparePanel()
+                revealTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(850))
+                    guard !Task.isCancelled else { return }
+                    self?.reveal(job.id)
+                }
+            }
+        } else {
+            reveal(job.id)
+            scheduleAdvance(after: job.id)
+        }
+    }
+
+    private func reveal(_ id: MonitorJob.Key) {
+        guard selected == id else { return }
+        revealTask?.cancel()
+        revealTask = nil
+        if panel?.isVisible != true { showPanel() }
+    }
+
+    private func scheduleAdvance(after id: MonitorJob.Key) {
+        guard advanceTask == nil, nextJob != nil else { return }
+        advanceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            self.advanceTask = nil
+            guard self.selected == id, let next = self.nextJob else { return }
+            self.focus(next)
+        }
     }
 
     func select(_ id: MonitorJob.Key) {
-        if selected != id { camera.stop() }
-        selected = id
-        updateCamera()
+        guard canReviewQueue, selected != id, let job = jobs.first(where: { $0.id == id }) else { return }
+        focus(job)
     }
 
     func close() {
-        guard let selected else { return }
-        dismissed.insert(selected)
-        jobs.removeAll { $0.id == selected }
-        resizePanel()
+        dismissed.formUnion(jobs.map(\.id))
+        presented.removeAll(keepingCapacity: true)
+        revealTask?.cancel()
+        revealTask = nil
+        advanceTask?.cancel()
+        advanceTask = nil
         camera.stop()
-        self.selected = jobs.first?.id
-        if jobs.isEmpty {
-            panel?.orderOut(nil)
-            telemetryTask?.cancel()
-            telemetryTask = nil
-            lastTelemetryFetch = .distantPast
-            telemetry = nil
-        } else {
-            updateCamera()
-        }
+        panel?.orderOut(nil)
+        jobs = []
+        selected = nil
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        lastTelemetryFetch = .distantPast
+        telemetry = nil
     }
 
     private func refreshTelemetry() {
@@ -185,8 +238,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         }
     }
 
-    private func showPanel() {
-        refreshTelemetry()
+    private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
             let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count)),
@@ -203,6 +255,12 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             window.appearance = MonitorAppearance.selected.windowAppearance
             panel = window
         }
+    }
+
+    private func showPanel() {
+        refreshTelemetry()
+        preparePanel()
+        resizePanel()
         guard let panel else { return }
         if !panel.isVisible,
            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {

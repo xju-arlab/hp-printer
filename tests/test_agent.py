@@ -2,11 +2,14 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
-from hp_printer.agent import Routing, create_agent
-from hp_printer.config import CUPS_UUID, LOCAL_PORT
-from hp_printer.ipp import Attribute, Group, request
+from hp_printer.agent import Credentials, Routing, create_agent
+from hp_printer.camera_access import CAMERA_BATCH_PATH, MONITOR_HEADER
+from hp_printer.config import CUPS_UUID, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
+from hp_printer.ipp import Attribute, Group, parse, request
+from hp_printer.lan import LAN_GATEWAY_URL
 
 
 def test_unicode_settings_preserve_remote_mode(tmp_path):
@@ -48,3 +51,95 @@ def test_agent_rejects_browser_origin_and_dns_rebinding(tmp_path):
         assert client.get("/health").status_code == 200
         assert client.get("/health", headers={"Origin": "https://example.test"}).status_code == 403
         assert client.get("/health", headers={"Host": "attacker.example"}).status_code == 403
+
+
+def test_mac_lan_print_batches_and_status_do_not_use_public_gateway(tmp_path, monkeypatch):
+    seen = []
+
+    def lan(req):
+        seen.append(req.url.path)
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"service": "hp-printer", "jobCamera": True})
+        if req.url.path == "/v1/status":
+            return httpx.Response(200, json={"online": True})
+        if req.url.path == CAMERA_BATCH_PATH:
+            assert req.headers[MONITOR_HEADER] == key
+            assert req.url.params["after"] == "123"
+            return httpx.Response(200, content=b"batch", headers={"Content-Type": "application/octet-stream"})
+        assert req.headers["Authorization"] == "Bearer test-account"
+        assert req.headers[MONITOR_HEADER] == key
+        return printer_reply(CUPS_UUID)
+
+    def public(req):
+        pytest.fail(f"unexpected public request: {req.url}")
+
+    mock_gateway(monkeypatch, lan, public)
+    with mac_agent_client(tmp_path) as client:
+        key = (tmp_path / "monitor.key").read_text()
+        print_request(client)
+        assert client.get("/health").json()["route"] == "lan"
+        assert client.get("/v1/status").json() == {"online": True}
+        assert client.get(CAMERA_BATCH_PATH).status_code == 403
+        batch = client.get(CAMERA_BATCH_PATH, params={"after": 123}, headers={MONITOR_HEADER: key})
+        assert batch.content == b"batch"
+    assert seen == ["/health", "/ipp/print", "/v1/status", CAMERA_BATCH_PATH]
+
+
+@pytest.mark.parametrize("mode", ["disabled", "unreachable", "dropped_before_upload", "unknown_print_result"])
+def test_mac_lan_fallback_does_not_replay_uncertain_print_jobs(tmp_path, monkeypatch, mode):
+    seen = []
+
+    def lan(req):
+        seen.append(("lan", req.url.path))
+        if mode == "unreachable" or mode == "dropped_before_upload" and req.url.path == "/ipp/print":
+            raise httpx.ConnectError("no LAN connection", request=req)
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"service": "hp-printer", "jobCamera": True})
+        raise httpx.ReadTimeout("print outcome is unknown", request=req)
+
+    def public(req):
+        seen.append(("public", req.url.path))
+        assert req.headers["Authorization"] == "Bearer test-account"
+        return printer_reply(CUPS_UUID)
+
+    mock_gateway(monkeypatch, lan, public)
+    if mode == "disabled":
+        (tmp_path / "settings.json").write_text('{"remote_only": true}', encoding="utf-8")
+    with mac_agent_client(tmp_path) as client:
+        result = print_request(client)
+        key = (tmp_path / "monitor.key").read_text()
+        batch = client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: key})
+        assert batch.status_code == 204
+        assert batch.headers["X-ICTHub-Camera-Route"] == "public"
+        if mode == "unknown_print_result":
+            assert result >= 0x400
+            assert ("public", "/ipp/print") not in seen
+        else:
+            assert result == 0
+            assert seen.count(("public", "/ipp/print")) == 1
+            assert client.get("/health").json()["route"] == "remote"
+        if mode == "disabled":
+            assert not any(route == "lan" for route, _ in seen)
+
+
+def mock_gateway(monkeypatch, lan, public):
+    async def token(self):
+        return "test-account"
+
+    monkeypatch.setattr(Credentials, "access_token", token)
+    monkeypatch.setattr(
+        "hp_printer.agent.lan_transports",
+        lambda **_: {LAN_GATEWAY_URL: httpx.MockTransport(lan), PUBLIC_URL: httpx.MockTransport(public)},
+    )
+
+
+def mac_agent_client(path):
+    return TestClient(create_agent(path, job_camera=True), base_url=f"http://127.0.0.1:{LOCAL_PORT}",
+                      client=("127.0.0.1", 12345))
+
+
+def print_request(client):
+    response = client.post(PRINTER_PATH, content=request(0x0002).encode(),
+                           headers={"Content-Type": "application/ipp"})
+    assert response.status_code == 200
+    return parse(response.content).code

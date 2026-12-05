@@ -12,19 +12,22 @@ final class MonitorCamera: ObservableObject {
         let bytes: Data
     }
 
-    private static let batchURL = URL(string: "https://hp.icthub.top/v1/print-camera/batch")!
+    private static let batchURL = URL(string: "http://127.0.0.1:18765/v1/print-camera/batch")!
+    private static let publicBatchURL = URL(string: "https://hp.icthub.top/v1/print-camera/batch")!
     private static let bridgeURL = URL(string: "http://127.0.0.1:18765/v1/print-camera/frame")!
     private let keyFile = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/ICTHubPrinter/monitor.key")
     private let session = URLSession(configuration: .ephemeral)
     private var task: Task<Void, Never>?
+    private var onFirstFrame: (() -> Void)?
     private var pending: [Frame] = []
     private var displayedStamp: UInt64 = 0
     private var receivedStamp: UInt64 = 0
     private var lastSuccess = Date.distantPast
 
-    func start() {
+    func start(onFirstFrame: @escaping () -> Void) {
         guard task == nil else { return }
+        self.onFirstFrame = onFirstFrame
         active = true
         status = "连接摄像头…"
         task = Task { [weak self] in
@@ -43,6 +46,7 @@ final class MonitorCamera: ObservableObject {
     func stop(clear: Bool = true) {
         task?.cancel()
         task = nil
+        onFirstFrame = nil
         active = false
         pending.removeAll(keepingCapacity: true)
         if clear {
@@ -66,9 +70,6 @@ final class MonitorCamera: ObservableObject {
                 playing = false
             } else if !playing {
                 if bufferedSince == nil { bufferedSince = now }
-                if frame == nil, let first = pending.first {
-                    frame = NSImage(data: first.bytes)
-                }
                 if pending.count >= 32 || bufferedSince.map({ $0.duration(to: now) >= .milliseconds(1700) }) == true {
                     playing = true
                     nextFrame = now
@@ -94,7 +95,8 @@ final class MonitorCamera: ObservableObject {
             let started = ProcessInfo.processInfo.systemUptime
             let received = await receiveFrames(renewal: renewal)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let wait = received ? max(0.03, 0.75 - elapsed) : 0.8
+            let wait = frame == nil && renewal ? max(0.02, 0.22 - elapsed) :
+                received ? max(0.03, 0.75 - elapsed) : 0.8
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }
@@ -116,7 +118,13 @@ final class MonitorCamera: ObservableObject {
         var target = URLComponents(url: Self.batchURL, resolvingAgainstBaseURL: false)!
         target.queryItems = [URLQueryItem(name: "after", value: String(receivedStamp)),
                              URLQueryItem(name: "limit", value: "48")]
-        let batch = await load(target.url!, key: key)
+        var batch = await load(target.url!, key: key)
+        if batch?.1.value(forHTTPHeaderField: "X-ICTHub-Camera-Route") == "public",
+           !Task.isCancelled {
+            var publicTarget = URLComponents(url: Self.publicBatchURL, resolvingAgainstBaseURL: false)!
+            publicTarget.queryItems = target.queryItems
+            batch = await load(publicTarget.url!, key: key)
+        }
         let code = batch?.1.statusCode
         guard !Task.isCancelled else { return false }
         if let (bytes, response) = batch, code == 200,
@@ -152,6 +160,11 @@ final class MonitorCamera: ObservableObject {
         if pending.count > 60 { pending.removeFirst(pending.count - 60) }
         if let latest = frames.map(\.stamp).max() { receivedStamp = max(receivedStamp, latest) }
         lastSuccess = Date()
+        if frame == nil, let first = pending.first, let picture = NSImage(data: first.bytes) {
+            frame = picture
+            onFirstFrame?()
+            onFirstFrame = nil
+        }
         return true
     }
 

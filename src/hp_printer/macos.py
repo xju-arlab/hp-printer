@@ -16,19 +16,16 @@ from pathlib import Path
 import httpx
 
 from . import __version__
-from .agent import create_agent
+from .agent import Routing, create_agent
 from .auth import AuthError, TokenVerifier, browser_login, refresh_tokens
 from .config import (
-    CUPS_UUID,
-    LAN_URL,
     LOCAL_PORT,
     LOCAL_URL,
     PRINTER_NAME,
-    PRINTER_PATH,
     PUBLIC_URL,
 )
 from .credentials import app_dir, load_tokens, save_tokens
-from .ipp import IPPError, parse, request
+from .lan import LAN_GATEWAY_URL, lan_transports
 from .macos_keychain import delete, disallow_interaction
 from .macos_status import QUEUE_NAME, read_status
 
@@ -64,17 +61,6 @@ def _apple_string(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _lan_available():
-    try:
-        body = request(uri=f"ipp://192.168.5.87:631{PRINTER_PATH}").encode()
-        with httpx.Client(timeout=2, trust_env=False) as client:
-            response = client.post(LAN_URL, content=body, headers={"Content-Type": "application/ipp"})
-        info = parse(response.content, allow_document=False)
-        return response.status_code == 200 and info.code < 0x400 and info.values(b"printer-uuid") == [CUPS_UUID.encode()]
-    except (httpx.HTTPError, IPPError, OSError):
-        return False
-
-
 def _status():
     return read_status()
 
@@ -98,13 +84,23 @@ def _authorize(allow_browser=True):
             tokens = browser_login()
     TokenVerifier().verify(tokens.get("access_token", ""))
     try:
-        with httpx.Client(timeout=20, trust_env=False) as client:
-            response = client.get(PUBLIC_URL + "/v1/me", headers={"Authorization": "Bearer " + tokens["access_token"]})
+        headers = {"Authorization": "Bearer " + tokens["access_token"]}
+        route = "remote"
+        with httpx.Client(timeout=20, trust_env=False, mounts=lan_transports()) as client:
+            if not Routing(app_dir()).remote_only():
+                try:
+                    response = client.get(LAN_GATEWAY_URL + "/v1/me", headers=headers, timeout=2)
+                    route = "lan"
+                except httpx.TransportError:
+                    pass
+            if route == "remote":
+                response = client.get(PUBLIC_URL + "/v1/me", headers=headers)
         if response.status_code != 200 or response.json().get("authorized") is not True:
             raise AuthError("账号暂时无法使用打印服务，请确认邮箱已验证且账号处于启用状态。")
     except httpx.HTTPError as exc:
         raise AuthError("暂时无法连接打印服务，请检查网络后重试。") from exc
     save_tokens(tokens)
+    return route
 
 
 def _launchctl(*arguments):
@@ -207,11 +203,9 @@ def _start_monitor(source: Path):
 
 
 def _install():
-    lan_available = _lan_available()
-    _authorize()
+    route = _authorize()
     _start_agent()
     uri = LOCAL_URL.replace("http://", "ipp://", 1)
-    route = "lan" if lan_available else "remote"
     _admin_lpadmin([
         "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
     ])

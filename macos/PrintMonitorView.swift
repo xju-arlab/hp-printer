@@ -4,7 +4,12 @@ struct PrintMonitorView: View {
     private static let width: CGFloat = 392
     private static let padding: CGFloat = 17
     private static let cameraHeight = (width - 2 * padding) * 3 / 4
-    static func size(for jobs: Int) -> CGSize { CGSize(width: width, height: cameraHeight + (jobs > 1 ? 287 : 259)) }
+    private static let queueRowHeight: CGFloat = 35
+    private static func queueHeight(_ rows: Int) -> CGFloat { CGFloat(min(rows, 3)) * queueRowHeight }
+    static func size(for jobs: Int) -> CGSize {
+        let queue = jobs > 1 ? queueHeight(jobs - 1) + 47 : 0
+        return CGSize(width: width, height: cameraHeight + 259 + queue)
+    }
     private static let beijingTime: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
@@ -34,7 +39,7 @@ struct PrintMonitorView: View {
             if let job = controller.job { taskCard(job) }
             cameraCard
             telemetryCard
-            if controller.jobs.count > 1 { jobPicker }
+            if !controller.otherJobs.isEmpty { taskQueue }
         }
         .padding(Self.padding)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -89,17 +94,17 @@ struct PrintMonitorView: View {
             .frame(width: 38, height: 38)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
-                    .accessibilityAddTraits(.updatesFrequently)
-                Text(job.name.isEmpty ? "未命名文档" : job.name)
-                    .font(.system(size: 12)).foregroundStyle(secondary).lineLimit(1).truncationMode(.middle)
-                Text(Self.beijingTime.string(from: job.timestamp))
-                    .font(.system(size: 10)).monospacedDigit().foregroundStyle(secondary)
-                    .accessibilityLabel("北京时间 \(Self.beijingTime.string(from: job.timestamp))")
+                if job.state != 9 {
+                    Text(job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                jobDetails(job, prominent: job.state == 9)
             }
             Spacer(minLength: 0)
-            if let duration = job.completionDuration {
-                Text(duration).font(.system(size: 11)).foregroundStyle(secondary).fixedSize()
+            if job.state == 9 {
+                Text(job.completionDuration ?? job.label).font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(mint).fixedSize()
+                    .accessibilityLabel("已完成，\(job.completionDuration ?? "")")
             }
         }
         .padding(11)
@@ -117,8 +122,12 @@ struct PrintMonitorView: View {
                     .accessibilityLabel("出纸口实时画面")
             } else {
                 VStack(spacing: 8) {
-                    Image(systemName: "video.slash").font(.system(size: 20))
-                    if camera.active { Text(camera.status).font(.system(size: 12)) }
+                    if camera.active {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text(camera.status).font(.system(size: 12))
+                    } else {
+                        Image(systemName: "video.slash").font(.system(size: 20))
+                    }
                 }
                 .foregroundStyle(Color(red: 0.69, green: 0.75, blue: 0.83))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -188,17 +197,63 @@ struct PrintMonitorView: View {
         .accessibilityHint(supply.low == true ? "墨量偏低" : "")
     }
 
-    private var jobPicker: some View {
-        HStack(spacing: 7) {
-            Spacer()
-            Menu {
-                ForEach(controller.jobs) { job in
-                    Button("\(job.label) · \(job.name)") { controller.select(job.id) }
+    private func jobDetails(_ job: MonitorJob, prominent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: prominent ? 5 : 2) {
+            Text(job.name.isEmpty ? "未命名文档" : job.name)
+                .font(.system(size: prominent ? 14 : 12, weight: prominent ? .medium : .regular))
+                .foregroundStyle(prominent ? Color.primary : secondary)
+                .lineLimit(1).truncationMode(.middle)
+            Text(Self.beijingTime.string(from: job.timestamp))
+                .font(.system(size: 10)).monospacedDigit().foregroundStyle(secondary)
+                .accessibilityLabel("北京时间 \(Self.beijingTime.string(from: job.timestamp))")
+        }
+    }
+
+    private var taskQueue: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label("队列", systemImage: "list.bullet")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                let waiting = controller.otherJobs.filter(\.outstanding).count
+                if waiting > 0 {
+                    Text("\(waiting) 项待处理").font(.system(size: 10)).foregroundStyle(secondary)
                 }
-            } label: { Text("切换任务") }
-                .menuStyle(.borderlessButton)
+            }
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(controller.otherJobs) { job in
+                        if controller.canReviewQueue {
+                            Button { controller.select(job.id) } label: { queueRow(job) }
+                                .buttonStyle(.plain)
+                        } else {
+                            queueRow(job)
+                        }
+                    }
+                }
+            }
+            .frame(height: Self.queueHeight(controller.otherJobs.count))
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func queueRow(_ job: MonitorJob) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: job.state == 9 ? "checkmark.circle" : "doc")
+                .font(.system(size: 11)).foregroundStyle(job.state == 9 ? mint : secondary)
+                .frame(width: 15)
+                .accessibilityHidden(true)
+            jobDetails(job)
+            Spacer(minLength: 5)
+            Text(job.completionDuration ?? job.label)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(job.state == 9 ? mint : secondary)
                 .fixedSize()
         }
-        .font(.system(size: 11))
+        .frame(height: Self.queueRowHeight)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }

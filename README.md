@@ -9,13 +9,13 @@
 
 ## 下载与使用
 
-**[Windows 下载](https://github.com/xju-arlab/hp-printer/releases/latest) · [macOS 下载](https://github.com/xju-arlab/hp-printer/releases/tag/macos-v0.2.2) · [GitCode 镜像](https://gitcode.com/xju-arlab/hp-printer/releases)**
+**[Windows 下载](https://github.com/xju-arlab/hp-printer/releases/latest) · [macOS 下载](https://github.com/xju-arlab/hp-printer/releases/tag/macos-v0.2.3) · [GitCode 镜像](https://gitcode.com/xju-arlab/hp-printer/releases)**
 
 1. 下载并运行 `ICTHubPrinterSetup.exe`。
 2. 登录账号并安装；新用户可在安装器注册、完成邮箱验证。
 3. 在 Word、PDF 阅读器等应用中按 **Ctrl+P**，选择 **算法实验室·惠普打印机**。
 
-macOS 用户下载 `ICTHubPrinter-macos-arm64.dmg`，将应用拖入 Applications 后打开并添加打印机。打印队列会自动选择实验室内网；外网打印前在应用中登录 ICTHub 账号。
+macOS 用户下载 `ICTHubPrinter-macos-arm64.dmg`，将应用拖入 Applications 后打开并添加打印机。在应用中登录 ICTHub 账号。Mac 在实验室同网段可直连树莓派，打印和直播自动选择内网或公网。
 
 macOS 应用可查看本机最近 5 个任务，窗口在前台时每 15 秒更新。安装后，从任意应用向实验室队列打印，屏幕右下角会弹出监看窗口，显示任务状态、墨量、纸张和出纸口直播。完成后窗口保留，点击关闭即可。连接、登录、缺纸和暂停会显示中文处理建议。实际出纸可通过直播或现场确认。[摄像头连接配置](docs/11-camera.md)
 
