@@ -1,15 +1,67 @@
 import asyncio
 import struct
 import sys
+import time
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from hp_printer.camera import OnDemandCapture, capture_completed_job, create_camera_app
+from hp_printer.camera import (
+    OnDemandCapture,
+    camera_frames,
+    capture_completed_job,
+    create_camera_app,
+)
 from hp_printer.ipp import Attribute, Group, parse, request
 
 JPEG = b"\xff\xd8camera frame\xff\xd9"
+
+
+def test_private_camera_feed_uses_capture_timestamps_across_partial_chunks():
+    def part(stamp, online):
+        headers = (f"\r\n--frame\r\nContent-Length: {len(JPEG)}\r\n"
+                   f"X-UStreamer-Online: {online}\r\nX-UStreamer-Grab-Time: {stamp}\r\n\r\n")
+        return headers.encode() + JPEG
+
+    data = part("1.25", "true") + part("1.30", "false") + part("1.50", "true")
+
+    class Parts(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for offset in range(0, len(data), 11):
+                yield data[offset:offset + 11]
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda _: httpx.Response(
+            200, headers={"Content-Type": "multipart/x-mixed-replace;boundary=frame"}, stream=Parts(),
+        ))
+        async with httpx.AsyncClient(transport=transport) as client:
+            assert [frame async for frame in camera_frames(client)] == [(JPEG, 1250000000), (JPEG, 1500000000)]
+
+    asyncio.run(scenario())
+
+
+def test_recent_camera_frames_honor_cursor_without_breaking_older_clients(monkeypatch):
+    capture = OnDemandCapture([])
+    now = time.monotonic()
+    capture.frames.extend([(now - 2, 1, JPEG), *((now, stamp, JPEG) for stamp in range(2, 32))])
+
+    async def already_awake(_client):
+        pass
+
+    monkeypatch.setattr(capture, "wake", already_awake)
+
+    async def scenario():
+        legacy = await capture.frames_after(None, None)
+        assert [stamp for stamp, _image in legacy] == list(range(26, 32))
+        current = await capture.frames_after(None, 0)
+        assert [stamp for stamp, _image in current] == list(range(8, 32))
+        next_batch = await capture.frames_after(None, 29)
+        assert [stamp for stamp, _image in next_batch] == [30, 31]
+        await capture.stop()
+        assert not capture.frames
+
+    asyncio.run(scenario())
 
 
 def test_camera_process_starts_on_request_and_stops_when_idle():

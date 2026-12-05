@@ -15,6 +15,8 @@ LOCAL_CAMERA_BATCH = "http://127.0.0.1:8766/job-batch"
 PRIVATE_FRAME = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
 MAX_FRAME_BYTES = 256 * 1024
 MAX_BATCH_BYTES = 512 * 1024
+MAX_BATCH_FRAMES = 24
+MAX_FRAME_CURSOR = (1 << 63) - 1
 
 
 def monitor_key(headers):

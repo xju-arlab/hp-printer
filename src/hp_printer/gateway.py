@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from . import __version__
 from .auth import AuthError, TokenVerifier, owner_key
@@ -18,6 +18,7 @@ from .camera_access import (
     LOCAL_CAMERA_FRAME,
     MAX_BATCH_BYTES,
     MAX_FRAME_BYTES,
+    MAX_FRAME_CURSOR,
     PRIVATE_FRAME,
     CameraAccess,
     monitor_key,
@@ -136,7 +137,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             return Response(status_code=503, headers=PRIVATE_FRAME)
 
     @app.get(CAMERA_BATCH_PATH)
-    async def camera_batch(req: Request):
+    async def camera_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR)):
         if not config.job_camera:
             return Response(status_code=404, headers=PRIVATE_FRAME)
         device = monitor_key(req.headers)
@@ -147,7 +148,10 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         try:
             if not await camera_access.has_active_job(client, owner, device):
                 return Response(status_code=403, headers=PRIVATE_FRAME)
-            async with client.stream("GET", LOCAL_CAMERA_BATCH, timeout=3) as batch:
+            params = {"after": after} if after is not None else None
+            async with client.stream("GET", LOCAL_CAMERA_BATCH, params=params, timeout=3) as batch:
+                if batch.status_code == 204:
+                    return Response(status_code=204, headers=PRIVATE_FRAME)
                 if batch.status_code != 200 or batch.headers.get("Content-Type") != "application/octet-stream":
                     return Response(status_code=503, headers=PRIVATE_FRAME)
                 data = bytearray()

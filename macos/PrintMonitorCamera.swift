@@ -20,6 +20,7 @@ final class MonitorCamera: ObservableObject {
     private var task: Task<Void, Never>?
     private var pending: [Frame] = []
     private var displayedStamp: UInt64 = 0
+    private var receivedStamp: UInt64 = 0
     private var lastSuccess = Date.distantPast
 
     func start() {
@@ -29,10 +30,11 @@ final class MonitorCamera: ObservableObject {
         task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { requests in
                 requests.addTask { [weak self] in await self?.playFrames() }
-                requests.addTask { [weak self] in await self?.pollFrames(renewal: true) }
-                requests.addTask { [weak self] in
-                    try? await Task.sleep(nanoseconds: 450_000_000)
-                    await self?.pollFrames(renewal: false)
+                for lane in 0..<3 {
+                    requests.addTask { [weak self] in
+                        if lane > 0 { try? await Task.sleep(nanoseconds: UInt64(lane) * 250_000_000) }
+                        await self?.pollFrames(renewal: lane == 0)
+                    }
                 }
             }
         }
@@ -46,12 +48,15 @@ final class MonitorCamera: ObservableObject {
         if clear {
             frame = nil
             displayedStamp = 0
+            receivedStamp = 0
             lastSuccess = .distantPast
         }
     }
 
     private func playFrames() async {
+        let clock = ContinuousClock()
         while !Task.isCancelled {
+            let deadline = clock.now.advanced(by: .milliseconds(33))
             if !pending.isEmpty {
                 let next = pending.removeFirst()
                 if let picture = NSImage(data: next.bytes) {
@@ -59,7 +64,7 @@ final class MonitorCamera: ObservableObject {
                     displayedStamp = next.stamp
                 }
             }
-            try? await Task.sleep(nanoseconds: 125_000_000)
+            try? await clock.sleep(until: deadline)
         }
     }
 
@@ -68,7 +73,7 @@ final class MonitorCamera: ObservableObject {
             let started = ProcessInfo.processInfo.systemUptime
             let received = await receiveFrames(renewal: renewal)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let wait = received ? max(0.04, 0.9 - elapsed) : 0.8
+            let wait = received ? max(0.03, 0.75 - elapsed) : 0.8
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }
@@ -87,13 +92,16 @@ final class MonitorCamera: ObservableObject {
             status = "打印后台待升级"
             return false
         }
-        let batch = await load(Self.batchURL, key: key)
+        var target = URLComponents(url: Self.batchURL, resolvingAgainstBaseURL: false)!
+        target.queryItems = [URLQueryItem(name: "after", value: String(receivedStamp))]
+        let batch = await load(target.url!, key: key)
         let code = batch?.1.statusCode
         guard !Task.isCancelled else { return false }
         if let (bytes, response) = batch, code == 200,
            response.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream" {
             return enqueue(Self.decode(bytes))
         }
+        if code == 204 { return true }
         if renewal && (code == 401 || code == 404), let (bytes, response) = await load(Self.bridgeURL, key: key),
            response.statusCode == 200, response.value(forHTTPHeaderField: "Content-Type") == "image/jpeg",
            !Task.isCancelled {
@@ -119,7 +127,8 @@ final class MonitorCamera: ObservableObject {
             pending.append(frame)
         }
         pending.sort { $0.stamp < $1.stamp }
-        if pending.count > 6 { pending.removeFirst(pending.count - 6) }
+        if pending.count > 24 { pending.removeFirst(pending.count - 24) }
+        if let latest = frames.map(\.stamp).max() { receivedStamp = max(receivedStamp, latest) }
         lastSuccess = Date()
         return true
     }
@@ -129,7 +138,7 @@ final class MonitorCamera: ObservableObject {
         let bytes = [UInt8](data)
         var offset = 0
         var result: [Frame] = []
-        while bytes.count - offset >= 12 && result.count < 6 {
+        while bytes.count - offset >= 12 && result.count < 24 {
             let stamp = bytes[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
             let length = bytes[(offset + 8)..<(offset + 12)].reduce(0) { ($0 << 8) | Int($1) }
             offset += 12

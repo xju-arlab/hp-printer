@@ -4,16 +4,23 @@ import asyncio
 import logging
 import struct
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import httpx
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .camera_access import FRAME_TIME_HEADER, MAX_BATCH_BYTES, MAX_FRAME_BYTES
+from .camera_access import (
+    FRAME_TIME_HEADER,
+    MAX_BATCH_BYTES,
+    MAX_BATCH_FRAMES,
+    MAX_FRAME_BYTES,
+    MAX_FRAME_CURSOR,
+)
 from .config import GatewayConfig
 from .ipp import MAX_ATTRIBUTES, Attribute, IPPError, Message, parse, request
 
@@ -36,14 +43,48 @@ class OnDemandCapture:
         self.lock = asyncio.Lock()
         self.process = None
         self.last_request = 0.0
+        self.frames = deque(maxlen=36)
+        self.frame_ready = asyncio.Event()
+        self.reader = None
 
-    async def wake(self):
+    async def wake(self, client=None):
         async with self.lock:
             self.last_request = time.monotonic()
             if self.process is None or self.process.returncode is not None:
+                await self.stop()
                 if self.prepare:
                     await self.configure_device()
                 self.process = await asyncio.create_subprocess_exec(*self.command)
+            if client is not None and self.reader is None:
+                self.reader = asyncio.create_task(self.sample_frames(client))
+
+    async def sample_frames(self, client):
+        while True:
+            try:
+                async for image, stamp in camera_frames(client):
+                    if not self.frames or stamp > self.frames[-1][1]:
+                        self.frames.append((time.monotonic(), stamp, image))
+                        self.frame_ready.set()
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                pass  # The device may still be completing its first exposure.
+            await asyncio.sleep(0.10)
+
+    async def frames_after(self, client, after):
+        await self.wake(client)
+
+        def fresh():
+            cutoff = time.monotonic() - 1.1
+            return [(stamp, image) for received, stamp, image in self.frames
+                    if received >= cutoff and stamp > (after or 0)]
+
+        frames = fresh()
+        if not frames:
+            # On a fast link, wait briefly for the next capture instead of spinning.
+            self.frame_ready.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.frame_ready.wait(), timeout=0.25)
+            frames = fresh()
+        return frames[-(6 if after is None else MAX_BATCH_FRAMES):]
 
     async def configure_device(self):
         try:
@@ -60,6 +101,12 @@ class OnDemandCapture:
             await setup.wait()
 
     async def stop(self):
+        if self.reader is not None:
+            self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+            self.reader = None
+        self.frames.clear()
+        self.frame_ready.clear()
         if self.process is None or self.process.returncode is not None:
             return
         with suppress(ProcessLookupError):
@@ -139,6 +186,48 @@ async def get_camera_frame(client: httpx.AsyncClient) -> tuple[bytes, int]:
     if not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
         raise ValueError("Invalid camera JPEG")
     return image, captured_at
+
+
+async def camera_frames(client: httpx.AsyncClient):
+    """Read each capture from the private µStreamer feed without polling snapshots."""
+    async with client.stream("GET", f"{CAPTURE_URL}/stream?extra_headers=1", timeout=2) as response:
+        response.raise_for_status()
+        if not response.headers.get("Content-Type", "").startswith("multipart/x-mixed-replace;"):
+            raise ValueError("Camera stream has an unexpected content type")
+        buffer = bytearray()
+        async for chunk in response.aiter_bytes():
+            buffer.extend(chunk)
+            while buffer:
+                header_end = buffer.find(b"\r\n\r\n")
+                if header_end < 0:
+                    if len(buffer) > 4096:
+                        raise ValueError("Camera stream headers are too large")
+                    break
+                headers = {}
+                for line in buffer[:header_end].splitlines():
+                    if b":" in line:
+                        key, value = line.split(b":", 1)
+                        headers[bytes(key).lower()] = bytes(value).strip()
+                try:
+                    length = int(headers[b"content-length"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError("Camera stream frame has no valid length") from exc
+                if not 4 <= length <= MAX_FRAME_BYTES:
+                    raise ValueError("Camera stream frame exceeds size limits")
+                start = header_end + 4
+                end = start + length
+                if len(buffer) < end:
+                    break
+                image = bytes(buffer[start:end])
+                del buffer[:end]
+                if headers.get(b"x-ustreamer-online") != b"true":
+                    continue
+                try:
+                    stamp = int(float(headers[b"x-ustreamer-grab-time"]) * 1_000_000_000)
+                except (KeyError, ValueError, OverflowError):
+                    stamp = time.monotonic_ns()
+                if 0 < stamp <= MAX_FRAME_CURSOR and image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
+                    yield image, stamp
 
 
 def save_frame(destination: Path, frame: bytes) -> None:
@@ -260,30 +349,24 @@ def create_camera_app(state_dir: Path, *, transport=None, capture=None):
         return Response(status_code=503, headers=PRIVATE)
 
     @app.get("/job-batch")
-    async def job_batch(req: Request):
+    async def job_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR)):
         if not capture:
             return Response(status_code=404, headers=PRIVATE)
-        data = bytearray()
-        last_frame = 0
         try:
-            await capture.wake()
-            async with asyncio.timeout(2):
-                for index in range(6):
-                    if index:
-                        await asyncio.sleep(0.11)
-                    frame, captured_at = await get_camera_frame(req.app.state.http)
-                    if captured_at <= last_frame:
-                        continue
-                    if len(frame) > MAX_FRAME_BYTES or len(data) + len(frame) + 12 > MAX_BATCH_BYTES:
-                        break
-                    data.extend(struct.pack("!QI", captured_at, len(frame)))
-                    data.extend(frame)
-                    last_frame = captured_at
-        except (OSError, ValueError, httpx.HTTPError, TimeoutError):
-            pass
-        if data:
-            return Response(bytes(data), media_type="application/octet-stream", headers=PRIVATE)
-        return Response(status_code=503, headers=PRIVATE)
+            frames = await capture.frames_after(req.app.state.http, after)
+        except OSError:
+            return Response(status_code=503, headers=PRIVATE)
+        if not frames:
+            return Response(status_code=204 if capture.frames else 503, headers=PRIVATE)
+        # If the byte budget is reached, preserve the newest frames first.
+        chunks = []
+        total = 0
+        for stamp, image in reversed(frames):
+            total += len(image) + 12
+            if total > MAX_BATCH_BYTES:
+                break
+            chunks.append(struct.pack("!QI", stamp, len(image)) + image)
+        return Response(b"".join(reversed(chunks)), media_type="application/octet-stream", headers=PRIVATE)
 
     @app.get("/stream")
     async def stream(req: Request):
