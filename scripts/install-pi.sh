@@ -33,7 +33,8 @@ systemctl enable hp-printer.service
 systemctl restart hp-printer.service
 for attempt in {1..20}; do
   if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8765/health >/dev/null 2>&1; then
-    "$release/scripts/install-pi-cleanup.sh"
+    bash "$release/scripts/install-pi-cleanup.sh"
+    bash "$release/scripts/install-pi-printer.sh"
     echo "Deployed hp-printer $revision"
     exit 0
   fi
