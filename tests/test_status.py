@@ -4,7 +4,7 @@ import struct
 import httpx
 
 from hp_printer.ipp import Attribute, Group, parse, request
-from hp_printer.status import PrinterStatus
+from hp_printer.status import PrinterStatus, parse_cdm_supplies
 
 
 def test_active_print_defers_device_telemetry_until_cups_is_idle():
@@ -62,7 +62,15 @@ def test_lan_device_url_polls_concurrently_during_printing():
     async def scenario():
         cups_url = "http://127.0.0.1:631/printers/HP_DeskJet_4900"
         lan_device = "http://192.168.5.250:631/ipp/print"
-        status = PrinterStatus(cups_url, lan_device)
+
+        async def fake_cdm(host):
+            assert host == "192.168.5.250"
+            return {
+                "K": {"levelPercent": 0},
+                "CMY": {"levelPercent": 1, "channels": {"C": 1, "M": 35, "Y": 19}},
+            }
+
+        status = PrinterStatus(cups_url, lan_device, cdm_fetcher=fake_cdm)
         hosts = []
 
         def handle(incoming):
@@ -73,6 +81,16 @@ def test_lan_device_url_polls_concurrently_during_printing():
             response.groups.append(Group(4, [
                 Attribute(0x23, b"printer-state", struct.pack("!i", 4)),
                 Attribute(0x44, b"printer-state-reasons", b"none"),
+                Attribute(0x42, b"marker-names", b"tri-color ink"),
+                Attribute(0x42, b"", b"black ink"),
+                Attribute(0x21, b"marker-levels", struct.pack("!i", 20)),
+                Attribute(0x21, b"", struct.pack("!i", 20)),
+                Attribute(0x44, b"marker-types", b"ink-cartridge"),
+                Attribute(0x44, b"", b"ink-cartridge"),
+                Attribute(0x42, b"marker-colors", b"#00FFFF#FF00FF#FFFF00"),
+                Attribute(0x42, b"", b"#000000"),
+                Attribute(0x21, b"marker-low-levels", struct.pack("!i", 2)),
+                Attribute(0x21, b"", struct.pack("!i", 20)),
             ]))
             return httpx.Response(200, content=response.encode())
 
@@ -81,5 +99,35 @@ def test_lan_device_url_polls_concurrently_during_printing():
             assert hosts == ["127.0.0.1", "192.168.5.250"]
             assert active["source"] == "device"
             assert active["state"] == "processing"
+            assert active["suppliesApproximate"] is False
+            cmy, black = active["supplies"]
+            assert cmy["levelPercent"] == 1
+            assert cmy["low"] is True
+            assert cmy["channels"] == {"C": 1, "M": 35, "Y": 19}
+            assert "青1%" in cmy["levelLabel"]
+            assert black["levelPercent"] == 0
+            assert black["low"] is True
+            assert black["levelLabel"] == "0%"
 
     asyncio.run(scenario())
+
+
+def test_parse_cdm_supplies_extracts_exact_cmyk_levels():
+    payload = {
+        "supplyStates": {
+            "K": {"pctLevelRemaining": 0, "state": "veryLow"},
+            "CMY": {
+                "pctLevelRemaining": 1,
+                "percentLifeRemainingC": 1,
+                "percentLifeRemainingM": 35,
+                "percentLifeRemainingY": 19,
+            },
+        }
+    }
+    parsed = parse_cdm_supplies(payload)
+    assert parsed == {
+        "K": {"levelPercent": 0},
+        "CMY": {"levelPercent": 1, "channels": {"C": 1, "M": 35, "Y": 19}},
+    }
+    assert parse_cdm_supplies({}) == {}
+    assert parse_cdm_supplies({"supplyStates": {"K": {"pctLevelRemaining": True}}}) == {}

@@ -1,9 +1,13 @@
 """Read-only, cached printer telemetry. Public output uses an attribute allowlist."""
 
 import asyncio
+import ipaddress
+import json
+import ssl
 import struct
 import time
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -67,12 +71,107 @@ def decode(message):
 
 
 DEFAULT_DEVICE_URL = "http://127.0.0.1:60000/ipp/print"
+MAX_CDM_BYTES = 64 * 1024
+
+
+def _valid_pct(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100 else None
+
+
+def parse_cdm_supplies(payload: dict) -> dict[str, dict]:
+    """Extract allowlisted exact ink percentages from HP CDM supplyAssessment JSON."""
+    states = payload.get("supplyStates")
+    if not isinstance(states, dict):
+        return {}
+    result: dict[str, dict] = {}
+    black = states.get("K")
+    if isinstance(black, dict):
+        pct = _valid_pct(black.get("pctLevelRemaining"))
+        if pct is not None:
+            result["K"] = {"levelPercent": pct}
+    color = states.get("CMY")
+    if isinstance(color, dict):
+        channels = {}
+        for code, field in (("C", "percentLifeRemainingC"), ("M", "percentLifeRemainingM"), ("Y", "percentLifeRemainingY")):
+            val = _valid_pct(color.get(field))
+            if val is not None:
+                channels[code] = val
+        overall = _valid_pct(color.get("pctLevelRemaining"))
+        candidates = [v for v in (overall, *channels.values()) if v is not None]
+        if candidates:
+            result["CMY"] = {"levelPercent": min(candidates), "channels": channels}
+    return result
+
+
+def apply_cdm_supplies(supplies: list[dict], cdm: dict[str, dict]) -> tuple[list[dict], bool]:
+    """Merge exact CDM ink percentages into IPP supplies while keeping schema backward-compatible."""
+    if not cdm or not supplies:
+        return supplies, False
+    updated = []
+    applied = False
+    for item in supplies:
+        entry = dict(item)
+        threshold = entry.get("lowThresholdPercent")
+        low_limit = max(threshold if isinstance(threshold, int) else 10, 10)
+        if entry.get("color") == "#000000" and "K" in cdm:
+            pct = cdm["K"]["levelPercent"]
+            entry.update({
+                "levelPercent": pct,
+                "levelRaw": pct,
+                "levelLabel": f"{pct}%",
+                "low": pct <= low_limit,
+            })
+            applied = True
+        elif entry.get("color") == "#00FFFF#FF00FF#FFFF00" and "CMY" in cdm:
+            pct = cdm["CMY"]["levelPercent"]
+            channels = cdm["CMY"].get("channels") or {}
+            if all(ch in channels for ch in ("C", "M", "Y")):
+                label = f"{pct}%（青{channels['C']}%·红{channels['M']}%·黄{channels['Y']}%）"
+            else:
+                label = f"{pct}%"
+            entry.update({
+                "levelPercent": pct,
+                "levelRaw": pct,
+                "levelLabel": label,
+                "low": pct <= low_limit,
+                "channels": channels or None,
+            })
+            applied = True
+        updated.append(entry)
+    return updated, applied
+
+
+async def fetch_lan_cdm_supplies(host: str) -> dict[str, dict]:
+    """Read exact ink assessment from the private LAN HP printer's self-signed HTTPS CDM."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return {}
+    if not addr.is_private or addr.is_loopback:
+        return {}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        async with httpx.AsyncClient(verify=ctx, trust_env=False, timeout=2.5) as cdm_client:
+            async with cdm_client.stream("GET", f"https://{host}/cdm/supply/v1/supplyAssessment") as response:
+                if response.status_code != 200:
+                    return {}
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > MAX_CDM_BYTES:
+                        return {}
+        return parse_cdm_supplies(json.loads(raw.decode("utf-8")))
+    except (httpx.HTTPError, ValueError, OSError):
+        return {}
 
 
 class PrinterStatus:
-    def __init__(self, cups_url, device_url=DEFAULT_DEVICE_URL):
+    def __init__(self, cups_url, device_url=DEFAULT_DEVICE_URL, *, cdm_fetcher=None):
         self.cups_url = cups_url
         self.device_url = device_url
+        self._cdm_fetcher = cdm_fetcher or fetch_lan_cdm_supplies
         self.lock = asyncio.Lock()
         self.checked_at = 0.0
         self.cached = None
@@ -132,11 +231,24 @@ class PrinterStatus:
                 # Single-interface IPP-over-USB: give CUPS exclusive use while printing.
                 device = {**self.last_reading("device"), "reachable": False,
                           "stale": True, "deferred": True}
-            else:
-                device = await self.read_source(client, "device", self.device_url)
-                if not device["reachable"] and not self._single_usb_channel and not printing:
+                cdm_supplies: dict[str, dict] = {}
+            elif not self._single_usb_channel:
+                host = urlsplit(self.device_url).hostname or ""
+                device, cdm_supplies = await asyncio.gather(
+                    self.read_source(client, "device", self.device_url),
+                    self._cdm_fetcher(host),
+                )
+                if not device["reachable"] and not printing:
                     # Fall back to USB ipp-usb if the LAN Wi-Fi address is temporarily offline.
                     device = await self.read_source(client, "device", DEFAULT_DEVICE_URL)
+            else:
+                device = await self.read_source(client, "device", self.device_url)
+                cdm_supplies = {}
+
+            supplies, exact_supplies = apply_cdm_supplies(device["supplies"], cdm_supplies)
+            if exact_supplies:
+                device = {**device, "supplies": supplies}
+                self.previous["device"] = device
 
             reported = queue if (printing and (self._single_usb_channel or not device["reachable"])) else device
             self.cached = {
@@ -148,7 +260,7 @@ class PrinterStatus:
                 "paperEmpty": reported["paperEmpty"] if reported["reachable"] else None,
                 "paperLow": reported["paperLow"] if reported["reachable"] else None,
                 "paperLabel": reported["paperLabel"] if reported["reachable"] else "暂不可读",
-                "supplies": device["supplies"], "suppliesApproximate": True,
+                "supplies": supplies, "suppliesApproximate": not exact_supplies,
                 "suppliesStale": device["stale"],
                 "source": "queue" if reported is queue else "device", "device": device, "queue": queue,
                 "paperReportsDiffer": (

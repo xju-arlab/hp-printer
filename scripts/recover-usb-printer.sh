@@ -58,6 +58,19 @@ if [[ "${1:-}" == "--tune-power" ]]; then
   exit 0
 fi
 
+if [[ "${1:-}" == "--align-printhead" ]]; then
+  [[ -n "${PRINTER_ADMIN_PIN:-}" ]] || {
+    echo "Set PRINTER_ADMIN_PIN=<8-digit cartridge-door PIN> in $ENV_FILE first." >&2
+    exit 2
+  }
+  echo "Triggering HP DeskJet 4900 printhead alignment (penAlignSemiauto) on ${PRINTER_WIFI_IP}..."
+  cdm_curl PATCH /cdm/calibration/v1/calibration/penAlignSemiauto '{"state":"pending"}'
+  echo
+  cdm_curl GET /cdm/calibration/v1/calibration/penAlignSemiauto
+  echo
+  exit 0
+fi
+
 if [[ "${1:-}" == "--watchdog" ]]; then
   # Only intervene if CUPS queue is stopped/disabled; never wake an idle sleeping printer.
   if lpstat -p HP_DeskJet_4900 2>/dev/null | grep -q "is idle"; then

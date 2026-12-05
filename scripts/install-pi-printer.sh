@@ -59,6 +59,22 @@ if [[ "$need_driver_update" -eq 1 ]]; then
   fi
 fi
 
+# 4b. Tune hpcups PPD for 3-tier IPP cupsPrintQuality (300/600/1200 dpi) and pure-black KGray monochrome.
+ppd_file="/etc/cups/ppd/${PRINTER_QUEUE}.ppd"
+if [[ -f "$ppd_file" && -f "$release/scripts/tune-hpcups-ppd.py" ]] && grep -q 'hpcups' "$ppd_file"; then
+  if lpstat -p "$PRINTER_QUEUE" 2>/dev/null | grep -q 'now printing'; then
+    echo "Queue $PRINTER_QUEUE is currently printing; skipping live PPD tuning." >&2
+  else
+    ppd_state=$(python3 "$release/scripts/tune-hpcups-ppd.py" "$ppd_file")
+    if [[ "$ppd_state" == "updated" ]]; then
+      systemctl restart cups
+      lpadmin -p "$PRINTER_QUEUE" -o ColorModel=RGB -o OutputMode=Normal -o cupsPrintQuality=Normal
+      cupsenable "$PRINTER_QUEUE"
+      cupsaccept "$PRINTER_QUEUE"
+    fi
+  fi
+fi
+
 # 5. Install and enable non-intrusive recovery watchdog timer.
 install -m 0644 "$release"/deploy/hp-printer-watchdog.{service,timer} /etc/systemd/system/
 
