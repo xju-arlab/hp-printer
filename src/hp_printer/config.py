@@ -27,6 +27,7 @@ class GatewayConfig:
     client_id: str = CLIENT_ID
     required_group: str = REQUIRED_GROUP
     max_request_bytes: int = 80 * 1024 * 1024
+    job_camera: bool = False
 
     @classmethod
     def load(cls, path: Path | None = None):

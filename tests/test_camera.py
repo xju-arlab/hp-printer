@@ -1,14 +1,35 @@
 import asyncio
 import struct
+import sys
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from hp_printer.camera import capture_completed_job, create_camera_app
+from hp_printer.camera import OnDemandCapture, capture_completed_job, create_camera_app
 from hp_printer.ipp import Attribute, Group, parse, request
 
 JPEG = b"\xff\xd8camera frame\xff\xd9"
+
+
+def test_camera_process_starts_on_request_and_stops_when_idle():
+    async def scenario():
+        capture = OnDemandCapture([sys.executable, "-c", "import time; time.sleep(30)"], idle_seconds=0.05)
+        watcher = asyncio.create_task(capture.stop_when_idle())
+        try:
+            assert capture.process is None
+            await capture.wake()
+            process = capture.process
+            assert process.returncode is None
+            await capture.wake()
+            assert capture.process is process
+            await asyncio.wait_for(process.wait(), timeout=3)
+            assert process.returncode is not None
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def jobs_response(jobs):

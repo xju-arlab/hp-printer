@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import httpx
@@ -30,11 +31,26 @@ def serve(config: Path | None = typer.Option(None, "--config")):
 def camera(
     state_dir: Path = typer.Option(Path(".runtime/camera")),
     port: int = typer.Option(8766, min=1, max=65535),
+    on_demand: bool = typer.Option(False, "--on-demand"),
 ):
     """Serve the printer camera view on loopback for local or SSH access."""
-    from .camera import create_camera_app
+    from .camera import OnDemandCapture, create_camera_app
 
-    uvicorn.run(create_camera_app(state_dir), host="127.0.0.1", port=port,
+    capture = None
+    if on_demand:
+        device = os.environ.get("CAMERA_DEVICE")
+        if not device:
+            raise typer.BadParameter("CAMERA_DEVICE is required with --on-demand")
+        capture = OnDemandCapture([
+            os.environ.get("CAMERA_EXECUTABLE", "/usr/bin/ustreamer"),
+            "--host=127.0.0.1", "--port=8767", f"--device={device}",
+            f"--format={os.environ.get('CAMERA_FORMAT', 'JPEG')}",
+            f"--resolution={os.environ.get('CAMERA_RESOLUTION', '1280x720')}",
+            f"--desired-fps={os.environ.get('CAMERA_FPS', '5')}",
+            f"--device-timeout={os.environ.get('CAMERA_DEVICE_TIMEOUT', '5')}",
+        ])
+
+    uvicorn.run(create_camera_app(state_dir, capture=capture), host="127.0.0.1", port=port,
                 access_log=False, proxy_headers=False)
 
 

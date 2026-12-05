@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hp_printer.auth import AuthError, owner_key
+from hp_printer.camera_access import CAMERA_FRAME_PATH, MONITOR_HEADER
 from hp_printer.config import ISSUER, GatewayConfig
 from hp_printer.gateway import JobOwners, create_app
 from hp_printer.ipp import Attribute, Group, parse, request
@@ -49,6 +50,65 @@ def test_auth_before_upstream(environment):
     assert client.post("/ipp/print", content=b"anything").status_code == 401
     assert send(client, request(), "invalid").status_code == 401
     assert calls == []
+
+
+def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path):
+    owner = owner_key({"iss": ISSUER, "sub": "user-a"})
+    device = "a" * 43
+    other_device = "b" * 43
+    state = 5
+    captured = 0
+
+    def backend(req):
+        nonlocal captured
+        if req.url.path == "/job-frame":
+            captured += 1
+            return httpx.Response(200, content=b"camera jpeg", headers={"Content-Type": "image/jpeg"})
+        incoming = parse(req.content)
+        reply = request()
+        reply.code = 0
+        if incoming.code == 5:
+            reply.groups.append(Group(2, [Attribute(0x21, b"job-id", struct.pack("!i", 42))]))
+        if incoming.code == 9:
+            reply.groups.append(Group(2, [
+                Attribute(0x42, b"job-originating-user-name", owner.encode()),
+                Attribute(0x23, b"job-state", struct.pack("!i", state)),
+            ]))
+        return httpx.Response(200, content=reply.encode())
+
+    def headers(device_key=device, account="user-a"):
+        return {"Authorization": f"Bearer {account}", MONITOR_HEADER: device_key}
+
+    settings = replace(GatewayConfig(), state_dir=str(tmp_path), job_camera=True)
+    app = create_app(settings, verifier=Verifier(), transport=httpx.MockTransport(backend))
+    with TestClient(app) as client:
+        assert client.get(CAMERA_FRAME_PATH).status_code == 401
+        assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
+
+        def submit(message, device_key=device):
+            result = client.post("/ipp/print", content=message.encode(),
+                                 headers={**headers(device_key), "Content-Type": "application/ipp"})
+            assert parse(result.content).code == 0
+
+        submit(request(5))
+        assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
+        document = request(6)
+        document.replace(b"job-id", 0x21, struct.pack("!i", 42))
+        document.replace(b"last-document", 0x22, b"\x01")
+        document.document = b"print contents"
+        submit(document, other_device)
+        assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
+        submit(document)
+        assert client.get(CAMERA_FRAME_PATH, headers=headers(other_device)).status_code == 403
+        assert client.get(CAMERA_FRAME_PATH, headers=headers(device, "user-b")).status_code == 403
+        assert captured == 0
+        live = client.get(CAMERA_FRAME_PATH, headers=headers())
+        assert live.content == b"camera jpeg"
+        assert live.headers["Cache-Control"] == "no-store"
+
+        state = 9
+        assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
+        assert captured == 1
 
 
 def test_read_and_submit_identity(environment):

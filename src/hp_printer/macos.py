@@ -36,6 +36,9 @@ LABEL = "top.icthub.printer.agent"
 AGENT_DIR = Path.home() / "Library/LaunchAgents"
 PLIST = AGENT_DIR / f"{LABEL}.plist"
 BACKEND = app_dir() / "ICTHubPrinterBackend"
+MONITOR_LABEL = "top.icthub.printer.monitor"
+MONITOR_PLIST = AGENT_DIR / f"{MONITOR_LABEL}.plist"
+MONITOR = app_dir() / "ICTHubPrintMonitor"
 
 
 def _run(command, *, timeout=30):
@@ -158,6 +161,41 @@ def _start_agent():
     raise RuntimeError("打印后台未能启动，请检查本机端口 18765 是否被占用。")
 
 
+def _stop_monitor():
+    uid = os.getuid()
+    _launchctl("bootout", f"gui/{uid}/{MONITOR_LABEL}")
+    _launchctl("bootout", f"gui/{uid}", str(MONITOR_PLIST))
+    MONITOR_PLIST.unlink(missing_ok=True)
+
+
+def _start_monitor(source: Path):
+    if not source.is_file():
+        raise RuntimeError("缺少打印监看组件，请重新打开完整的安装包。")
+    if source.resolve() != MONITOR.resolve():
+        temporary = MONITOR.with_suffix(".new")
+        try:
+            shutil.copy2(source, temporary)
+            temporary.chmod(0o755)
+            os.replace(temporary, MONITOR)
+        finally:
+            temporary.unlink(missing_ok=True)
+    _stop_monitor()
+    AGENT_DIR.mkdir(parents=True, exist_ok=True)
+    document = {
+        "Label": MONITOR_LABEL,
+        "ProgramArguments": [str(MONITOR)],
+        "LimitLoadToSessionType": "Aqua",
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardErrorPath": str(app_dir() / "monitor.log"),
+    }
+    MONITOR_PLIST.write_bytes(plistlib.dumps(document))
+    MONITOR_PLIST.chmod(0o600)
+    loaded = _launchctl("bootstrap", f"gui/{os.getuid()}", str(MONITOR_PLIST))
+    if loaded.returncode:
+        raise RuntimeError("无法启动打印监看后台，请在本机图形会话中重新安装。")
+
+
 def _install():
     lan_available = _lan_available()
     if not lan_available:
@@ -168,6 +206,7 @@ def _install():
     _admin_lpadmin([
         "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
     ])
+    _start_monitor(Path(sys.executable).resolve().with_name(MONITOR.name))
     return {"stage": "installed", "route": route}
 
 
@@ -180,6 +219,9 @@ def _uninstall():
     if _run(["/usr/bin/lpstat", "-v", QUEUE_NAME]).returncode == 0:
         _admin_lpadmin(["-x", QUEUE_NAME])
     _stop_agent()
+    _stop_monitor()
+    MONITOR.unlink(missing_ok=True)
+    (app_dir() / "monitor.key").unlink(missing_ok=True)
     delete()
     return {"stage": "uninstalled"}
 
@@ -187,7 +229,7 @@ def _uninstall():
 def _agent():
     import uvicorn
 
-    uvicorn.run(create_agent(), host="127.0.0.1", port=LOCAL_PORT, log_level="warning", access_log=False)
+    uvicorn.run(create_agent(job_camera=True), host="127.0.0.1", port=LOCAL_PORT, log_level="warning", access_log=False)
 
 
 def main():

@@ -4,12 +4,26 @@ import SwiftUI
 
 @main
 struct ICTHubPrinterMacApp: App {
+    @AppStorage(MonitorAppearance.key, store: MonitorAppearance.defaults) private var monitorAppearance = MonitorAppearance.system
+
     var body: some Scene {
         WindowGroup {
             PrinterView()
                 .frame(width: 560)
         }
         .windowResizability(.contentSize)
+        Settings {
+            Form {
+                Picker("浮窗配色", selection: $monitorAppearance) {
+                    ForEach(MonitorAppearance.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(24)
+            .frame(width: 380)
+        }
     }
 }
 

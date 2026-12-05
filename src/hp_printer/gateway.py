@@ -10,6 +10,14 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from . import __version__
 from .auth import AuthError, TokenVerifier, owner_key
+from .camera_access import (
+    CAMERA_FRAME_PATH,
+    LOCAL_CAMERA_FRAME,
+    MAX_FRAME_BYTES,
+    PRIVATE_FRAME,
+    CameraAccess,
+    monitor_key,
+)
 from .config import GatewayConfig
 from .ipp import (
     CREATE_OPERATIONS,
@@ -55,6 +63,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     verifier = verifier or TokenVerifier(config.issuer, config.client_id, config.required_group)
     concurrency = asyncio.Semaphore(4)
     printer_status = PrinterStatus(config.cups_url)
+    camera_access = CameraAccess(config.cups_url)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -78,7 +87,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
 
     @app.get("/health")
     def health():
-        return {"service": "hp-printer", "version": __version__, "revision": os.getenv("HP_PRINTER_REVISION", "unknown")}
+        return {"service": "hp-printer", "version": __version__, "revision": os.getenv("HP_PRINTER_REVISION", "unknown"),
+                "jobCamera": config.job_camera}
 
     @app.get("/")
     def index():
@@ -94,6 +104,27 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     def me(req: Request):
         claims = identity(req)
         return {"authorized": True, "username": claims.get("preferred_username", ""), "emailVerified": True}
+
+    @app.get(CAMERA_FRAME_PATH)
+    async def job_camera(req: Request):
+        if not config.job_camera:
+            return Response(status_code=404, headers=PRIVATE_FRAME)
+        claims = await asyncio.to_thread(identity, req)
+        client = req.app.state.http
+        try:
+            if not await camera_access.has_active_job(client, owner_key(claims), monitor_key(req.headers)):
+                return Response(status_code=403, headers=PRIVATE_FRAME)
+            async with client.stream("GET", LOCAL_CAMERA_FRAME, timeout=3) as frame:
+                if frame.status_code != 200 or frame.headers.get("Content-Type") != "image/jpeg":
+                    return Response(status_code=503, headers=PRIVATE_FRAME)
+                data = bytearray()
+                async for chunk in frame.aiter_bytes():
+                    if len(data) + len(chunk) > MAX_FRAME_BYTES:
+                        return Response(status_code=502, headers=PRIVATE_FRAME)
+                    data.extend(chunk)
+            return Response(bytes(data), media_type="image/jpeg", headers=PRIVATE_FRAME)
+        except (httpx.HTTPError, IPPError):
+            return Response(status_code=503, headers=PRIVATE_FRAME)
 
     @app.post("/ipp/print")
     async def print_request(req: Request):
@@ -159,7 +190,12 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 new_id = outgoing.job_id()
                 if new_id:
                     owners.record(new_id, owner)
+                    if config.job_camera:
+                        camera_access.created(new_id, owner, monitor_key(req.headers), incoming.code == 0x0002)
                     log.info("accepted job=%s owner=%s", new_id, owner)
+            if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
+                    and incoming.values(b"last-document", 1) == [b"\x01"]):
+                camera_access.document_sent(job_id, owner, monitor_key(req.headers))
             if incoming.code == 0x000A:
                 kept = []
                 for group in outgoing.groups:

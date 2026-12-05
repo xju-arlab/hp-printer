@@ -2,9 +2,11 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import httpx
 import jwt
@@ -12,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from . import __version__
 from .auth import AuthError, refresh_tokens
+from .camera_access import CAMERA_FRAME_PATH, MONITOR_HEADER, PRIVATE_FRAME, monitor_key
 from .config import CUPS_UUID, LAN_URL, LOCAL_PORT, PRINTER_PATH, PUBLIC_URL
 from .credentials import app_dir, load_tokens, save_tokens
 from .ipp import (
@@ -88,19 +91,41 @@ class Routing:
         os.replace(temporary, self.directory / "routes.json")
 
 
-def create_agent(directory: Path | None = None):
+def create_agent(directory: Path | None = None, *, job_camera=False):
     directory = directory or app_dir()
     directory.mkdir(parents=True, exist_ok=True)
     routing = Routing(directory)
     credentials = Credentials()
     semaphore = asyncio.Semaphore(2)
     status = {"route": "unknown", "loginRequired": False}
+    camera_key = secrets.token_urlsafe(32) if job_camera else ""
+    camera_probe = {"checked": float("-inf"), "available": False}
 
     @asynccontextmanager
     async def lifespan(app):
-        app.state.http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(180, connect=10), follow_redirects=False)
-        yield
-        await app.state.http.aclose()
+        if camera_key:
+            with NamedTemporaryFile(dir=directory, delete=False) as key:
+                pending = Path(key.name)
+                try:
+                    key.write(camera_key.encode())
+                    key.close()
+                    pending.replace(directory / "monitor.key")
+                finally:
+                    pending.unlink(missing_ok=True)
+        async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(180, connect=10),
+                                     follow_redirects=False) as client:
+            app.state.http = client
+            yield
+
+    async def gateway_supports_camera(client):
+        if time.monotonic() - camera_probe["checked"] >= 30:
+            try:
+                response = await client.get(PUBLIC_URL + "/health", timeout=2)
+                camera_probe["available"] = response.status_code == 200 and response.json().get("jobCamera") is True
+            except (httpx.HTTPError, ValueError, AttributeError):
+                camera_probe["available"] = False
+            camera_probe["checked"] = time.monotonic()
+        return camera_probe["available"]
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -117,6 +142,22 @@ def create_agent(directory: Path | None = None):
     @app.get("/health")
     def health():
         return {"service": "icthub-printer-agent", "version": __version__, **status}
+
+    @app.get(CAMERA_FRAME_PATH)
+    async def job_frame(req: Request):
+        if not camera_key or not secrets.compare_digest(camera_key, monitor_key(req.headers)):
+            return Response(status_code=403, headers=PRIVATE_FRAME)
+        try:
+            token = await credentials.access_token()
+            reply = await req.app.state.http.get(PUBLIC_URL + CAMERA_FRAME_PATH, timeout=5,
+                                                 headers={"Authorization": "Bearer " + token,
+                                                          MONITOR_HEADER: camera_key})
+        except (httpx.HTTPError, AuthError):
+            return Response(status_code=503, headers=PRIVATE_FRAME)
+        if reply.status_code != 200 or reply.headers.get("Content-Type") != "image/jpeg":
+            return Response(status_code=reply.status_code if reply.status_code >= 400 else 502,
+                            headers=PRIVATE_FRAME)
+        return Response(reply.content, media_type="image/jpeg", headers=PRIVATE_FRAME)
 
     @app.get(PRINTER_PATH)
     @app.get(PRINTER_PATH.lower())
@@ -141,11 +182,21 @@ def create_agent(directory: Path | None = None):
             except IPPError as exc:
                 raise HTTPException(400, str(exc)) from None
             route = await routing.route(req.app.state.http, job_id)
+            token = None
+            if (camera_key and route == "lan" and incoming.code in CREATE_OPERATIONS
+                    and await gateway_supports_camera(req.app.state.http)):
+                try:
+                    token = await credentials.access_token()
+                    route = "remote"
+                except AuthError:
+                    pass  # The normal LAN queue is available without a camera grant.
             status["route"] = route
             headers = {"Content-Type": "application/ipp"}
             if route == "remote":
                 try:
-                    headers["Authorization"] = "Bearer " + await credentials.access_token()
+                    headers["Authorization"] = "Bearer " + (token or await credentials.access_token())
+                    if camera_key:
+                        headers[MONITOR_HEADER] = camera_key
                     status["loginRequired"] = False
                 except AuthError:
                     status["loginRequired"] = True

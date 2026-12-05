@@ -1,8 +1,8 @@
 # USB 摄像头监看
 
-树莓派上的 µStreamer 采集 USB 摄像头的 MJPEG 画面。监看页显示出纸口直播、打印机状态和最近一张打印尾图。页面上的「仅看尾图」可关闭当前浏览器的视频连接。直播暂不可用时，页面显示已有的尾图和拍摄时间。
+树莓派用 µStreamer 采集出纸口画面。Mac 打印监看窗口经过现有打印网关取回逐帧 JPEG，安装并登录后可通过同一个入口在内网和外网查看本机任务。没有合格请求持续取帧时，采集进程退出并释放 USB 摄像头。
 
-## 在 Mac 或 Windows 上显示
+## 本地诊断页面
 
 服务在树莓派启动后，在本机终端运行以下命令。`pi4` 是现有 SSH 别名，命令需要保持运行。
 
@@ -10,9 +10,15 @@
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18767:127.0.0.1:8766 pi4
 ```
 
-用本机浏览器打开 [打印机监看](http://127.0.0.1:18767/)。Mac 也可以在另一个终端运行 `open http://127.0.0.1:18767/`。如果本机端口已占用，把 `-L` 里的 `18767` 和浏览器地址里的端口改为同一个空闲端口。
+用本机浏览器打开 [打印机监看](http://127.0.0.1:18767/)，查看设备状态和最近的打印尾图。Mac 也可以在另一个终端运行 `open http://127.0.0.1:18767/`。如果本机端口已占用，把 `-L` 里的 `18767` 和浏览器地址里的端口改为同一个空闲端口。
 
 还没有插摄像头时，可先在开发电脑运行 `uv run --locked hp-printer camera --port 18767` 并打开同一地址，查看页面和离线提示。实机画面需要树莓派上的 µStreamer。
+
+## macOS 自动弹窗
+
+在新版 Mac 安装器中添加或修复打印机后，关闭安装器也可以自动监看。用 ⌘P 向「算法实验室·惠普打印机」提交任务，右下角会显示当前任务、北京时间、打印机状态、墨量和纸张。任务完成后窗口保留，点击右上角 × 关闭。提交多份任务时可在窗口底部切换。
+
+在安装器里登录打印账号，浮窗即可使用启用了任务摄像头的网关。同一账号在多台电脑登录时，画面仅发给有自己活动任务的电脑。网关在成功接收打印数据后记录账号、设备和任务的对应关系，每次取帧都重查任务状态。任务结束后浮窗保留最后收到的一帧。相机暂不可用时，窗口仍继续更新打印状态和墨量。内网未登录时可以使用内网打印队列。
 
 ## 树莓派部署
 
@@ -45,20 +51,21 @@ CAMERA_FPS=5
 CAMERA_DEVICE_TIMEOUT=5
 ```
 
-在 `/opt/hp-printer/current` 已部署包含 `camera` 命令的版本后，通过下列命令启用可选服务。现有打印安装脚本会照常部署网关，摄像头服务由这一步单独启用。
+在 `/opt/hp-printer/current` 部署此版本后，先启用摄像头服务，再在 `/etc/hp-printer/config.toml` 的 `[gateway]` 段设 `job_camera = true`，重启打印网关。
 
 ```bash
 cd /opt/hp-printer/current
-sudo install -m 0644 deploy/hp-printer-camera*.service /etc/systemd/system/
+sudo install -m 0644 deploy/hp-printer-camera.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now hp-printer-camera.service
-sudo systemctl status hp-printer-camera.service hp-printer-camera-capture.service
+sudo systemctl restart hp-printer.service
+sudo systemctl status hp-printer-camera.service hp-printer.service
 ```
 
-两个服务分别监听树莓派的 `127.0.0.1:8766` 和 `127.0.0.1:8767`。用 SSH 控制谁可以看，监看端口仅走环回地址。需要关闭监看时运行 `sudo systemctl disable --now hp-printer-camera.service`，采集也会停止。
+监看服务监听树莓派的 `127.0.0.1:8766`。收到来自打印网关的有效取帧请求后，启动 `127.0.0.1:8767` 的 µStreamer，约 5 秒无取帧请求后停止采集。摄像头服务启动时会停止旧的常驻采集单元。关闭服务时可运行 `sudo systemctl disable --now hp-printer-camera.service`。
 
 ## 尾图行为
 
-服务每约 3 秒只读查询 CUPS。任务报告 `completed` 后保存摄像头当前画面并替换上一次的 JPEG，取消或中止的任务跳过。一轮看到多个刚完成的任务时，拍最近的一次。摄像头临时离线会短暂重试，超过任务完成时间 30 秒则跳过，保留原有尾图。服务启动前的旧任务不会触发补拍。
+服务每约 3 秒只读查询 CUPS。任务报告 `completed` 后，如果采集仍在运行，就保存当前画面并替换上一次 JPEG。任务取消、中止或摄像头已经休眠时，保留原有尾图。
 
 尾图保存在 `/var/lib/hp-printer-camera/latest.jpg`，页面显示的是拍摄时间。CUPS 报告完成后，仍以画面或现场核对实际出纸。

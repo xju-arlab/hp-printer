@@ -4,7 +4,7 @@ import asyncio
 import logging
 import struct
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .camera_access import MAX_FRAME_BYTES
 from .config import GatewayConfig
 from .ipp import MAX_ATTRIBUTES, Attribute, IPPError, Message, parse, request
 
@@ -25,6 +26,43 @@ POLL_INTERVAL = 3
 MAX_CAPTURE_AGE = 30
 MAX_JPEG_BYTES = 4 * 1024 * 1024
 PRIVATE = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+
+
+class OnDemandCapture:
+    def __init__(self, command, *, idle_seconds=5):
+        self.command = command
+        self.idle_seconds = idle_seconds
+        self.lock = asyncio.Lock()
+        self.process = None
+        self.last_request = 0.0
+
+    async def wake(self):
+        async with self.lock:
+            self.last_request = time.monotonic()
+            if self.process is None or self.process.returncode is not None:
+                self.process = await asyncio.create_subprocess_exec(*self.command)
+
+    async def stop(self):
+        if self.process is None or self.process.returncode is not None:
+            return
+        with suppress(ProcessLookupError):
+            self.process.terminate()
+        try:
+            await asyncio.wait_for(self.process.wait(), timeout=3)
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                self.process.kill()
+            await self.process.wait()
+
+    async def stop_when_idle(self):
+        try:
+            while True:
+                await asyncio.sleep(1)
+                async with self.lock:
+                    if time.monotonic() - self.last_request >= self.idle_seconds:
+                        await self.stop()
+        finally:
+            await self.stop()
 
 
 def integer(job: Message, name: bytes) -> int:
@@ -135,7 +173,7 @@ async def printer_labels(client):
         return None
 
 
-def create_camera_app(state_dir: Path, *, transport=None):
+def create_camera_app(state_dir: Path, *, transport=None, capture=None):
     tail = state_dir / "latest.jpg"
 
     @asynccontextmanager
@@ -143,12 +181,15 @@ def create_camera_app(state_dir: Path, *, transport=None):
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         async with httpx.AsyncClient(trust_env=False, timeout=5, transport=transport) as client:
             app.state.http = client
-            task = asyncio.create_task(watch_completions(client, tail))
+            tasks = [asyncio.create_task(watch_completions(client, tail))]
+            if capture:
+                tasks.append(asyncio.create_task(capture.stop_when_idle()))
             try:
                 yield
             finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -182,8 +223,24 @@ def create_camera_app(state_dir: Path, *, transport=None):
             return Response(status_code=404, headers=PRIVATE)
         return Response(frame, media_type="image/jpeg", headers=PRIVATE)
 
+    @app.get("/job-frame")
+    async def job_frame(req: Request):
+        if not capture:
+            return Response(status_code=404, headers=PRIVATE)
+        try:
+            await capture.wake()
+            async with asyncio.timeout(2):
+                frame = await get_camera_frame(req.app.state.http)
+            if len(frame) <= MAX_FRAME_BYTES:
+                return Response(frame, media_type="image/jpeg", headers=PRIVATE)
+        except (OSError, ValueError, httpx.HTTPError, TimeoutError):
+            pass  # The client retries while its job remains active, including camera warm-up.
+        return Response(status_code=503, headers=PRIVATE)
+
     @app.get("/stream")
     async def stream(req: Request):
+        if capture:
+            return Response(status_code=403, headers=PRIVATE)
         client = req.app.state.http
         upstream_request = client.build_request("GET", f"{CAPTURE_URL}/stream")
         try:

@@ -1,0 +1,5 @@
+module ICTHubCUPS [system] {
+    header "CUPS.h"
+    link "cups"
+    export *
+}
