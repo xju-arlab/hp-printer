@@ -52,6 +52,7 @@ def camera(
             f"--resolution={os.environ.get('CAMERA_RESOLUTION', '1280x720')}",
             f"--desired-fps={os.environ.get('CAMERA_FPS', '5')}",
             f"--device-timeout={os.environ.get('CAMERA_DEVICE_TIMEOUT', '5')}",
+            f"--quality={os.environ.get('CAMERA_JPEG_QUALITY', '72')}",
         ], prepare=prepare)
 
     uvicorn.run(create_camera_app(state_dir, capture=capture), host="127.0.0.1", port=port,

@@ -1,4 +1,5 @@
 import struct
+import time
 from dataclasses import replace
 
 import httpx
@@ -6,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hp_printer.auth import AuthError, owner_key
-from hp_printer.camera_access import CAMERA_FRAME_PATH, FRAME_TIME_HEADER, MONITOR_HEADER
+from hp_printer.camera_access import (
+    CAMERA_BATCH_PATH,
+    CAMERA_FRAME_PATH,
+    FRAME_TIME_HEADER,
+    MONITOR_HEADER,
+)
 from hp_printer.config import ISSUER, GatewayConfig
 from hp_printer.gateway import JobOwners, create_app
 from hp_printer.ipp import Attribute, Group, parse, request
@@ -16,7 +22,7 @@ class Verifier:
     def verify(self, token):
         if token not in ("user-a", "user-b"):
             raise AuthError("denied")
-        return {"iss": ISSUER, "sub": token}
+        return {"iss": ISSUER, "sub": token, "exp": time.time() + 60}
 
 
 @pytest.fixture
@@ -58,13 +64,18 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
     other_device = "b" * 43
     state = 5
     captured = 0
+    finish_during_batch = False
 
     def backend(req):
-        nonlocal captured
+        nonlocal captured, state
         if req.url.path == "/job-frame":
             captured += 1
             return httpx.Response(200, content=b"camera jpeg",
                                   headers={"Content-Type": "image/jpeg", FRAME_TIME_HEADER: "123456"})
+        if req.url.path == "/job-batch":
+            if finish_during_batch:
+                state = 9
+            return httpx.Response(200, content=b"camera batch", headers={"Content-Type": "application/octet-stream"})
         incoming = parse(req.content)
         reply = request()
         reply.code = 0
@@ -84,6 +95,7 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
     app = create_app(settings, verifier=Verifier(), transport=httpx.MockTransport(backend))
     with TestClient(app) as client:
         assert client.get(CAMERA_FRAME_PATH).status_code == 401
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 401
         assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
 
         def submit(message, device_key=device):
@@ -108,7 +120,11 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
         assert live.headers["Cache-Control"] == "no-store"
         assert live.headers[FRAME_TIME_HEADER] == "123456"
 
-        state = 9
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: other_device}).status_code == 401
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).content == b"camera batch"
+        finish_during_batch = True
+        assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 403
+
         assert client.get(CAMERA_FRAME_PATH, headers=headers()).status_code == 403
         assert captured == 1
 

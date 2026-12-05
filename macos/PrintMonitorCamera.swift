@@ -7,12 +7,19 @@ final class MonitorCamera: ObservableObject {
     @Published private(set) var status = "连接摄像头…"
     @Published private(set) var active = false
 
-    private static let endpoint = URL(string: "http://127.0.0.1:18765/v1/print-camera/frame")!
+    private struct Frame {
+        let stamp: UInt64
+        let bytes: Data
+    }
+
+    private static let batchURL = URL(string: "https://hp.icthub.top/v1/print-camera/batch")!
+    private static let bridgeURL = URL(string: "http://127.0.0.1:18765/v1/print-camera/frame")!
     private let keyFile = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/ICTHubPrinter/monitor.key")
     private let session = URLSession(configuration: .ephemeral)
     private var task: Task<Void, Never>?
-    private var latestFrame: Int64 = 0
+    private var pending: [Frame] = []
+    private var displayedStamp: UInt64 = 0
     private var lastSuccess = Date.distantPast
 
     func start() {
@@ -21,11 +28,11 @@ final class MonitorCamera: ObservableObject {
         status = "连接摄像头…"
         task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { requests in
-                for lane in 0..<2 {
-                    requests.addTask { [weak self] in
-                        if lane > 0 { try? await Task.sleep(nanoseconds: 170_000_000) }
-                        await self?.pollFrames()
-                    }
+                requests.addTask { [weak self] in await self?.playFrames() }
+                requests.addTask { [weak self] in await self?.pollFrames(renewal: true) }
+                requests.addTask { [weak self] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    await self?.pollFrames(renewal: false)
                 }
             }
         }
@@ -35,54 +42,101 @@ final class MonitorCamera: ObservableObject {
         task?.cancel()
         task = nil
         active = false
+        pending.removeAll(keepingCapacity: true)
         if clear {
             frame = nil
-            latestFrame = 0
+            displayedStamp = 0
             lastSuccess = .distantPast
         }
     }
 
-    private func pollFrames() async {
+    private func playFrames() async {
+        while !Task.isCancelled {
+            if !pending.isEmpty {
+                let next = pending.removeFirst()
+                if let picture = NSImage(data: next.bytes) {
+                    frame = picture
+                    displayedStamp = next.stamp
+                }
+            }
+            try? await Task.sleep(nanoseconds: 125_000_000)
+        }
+    }
+
+    private func pollFrames(renewal: Bool) async {
         while !Task.isCancelled {
             let started = ProcessInfo.processInfo.systemUptime
-            let received = await receiveFrame()
+            let received = await receiveFrames(renewal: renewal)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let wait = received ? max(0.02, 0.34 - elapsed) : 1.0
+            let wait = received ? max(0.04, 0.9 - elapsed) : 0.8
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }
 
-    private func receiveFrame() async -> Bool {
+    private func load(_ url: URL, key: String) async -> (Data, HTTPURLResponse)? {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return nil }
+        return (data, http)
+    }
+
+    private func receiveFrames(renewal: Bool) async -> Bool {
         let key = try? String(contentsOf: keyFile, encoding: .utf8)
         guard let key, key.count == 43 else {
             status = "打印后台待升级"
             return false
         }
-        var request = URLRequest(url: Self.endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
-        request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
-        let result = try? await session.data(for: request)
+        let batch = await load(Self.batchURL, key: key)
+        let code = batch?.1.statusCode
         guard !Task.isCancelled else { return false }
-        if let (data, response) = result,
-           let http = response as? HTTPURLResponse, http.statusCode == 200,
-           http.value(forHTTPHeaderField: "Content-Type") == "image/jpeg",
-           let image = NSImage(data: data) {
-            let stamp = http.value(forHTTPHeaderField: "X-ICTHub-Captured-At").flatMap(Int64.init)
-            if stamp.map({ $0 > latestFrame }) ?? true {
-                frame = image
-                if let stamp { latestFrame = stamp }
-                lastSuccess = Date()
-            }
-            return true
+        if let (bytes, response) = batch, code == 200,
+           response.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream" {
+            return enqueue(Self.decode(bytes))
         }
-        if Date().timeIntervalSince(lastSuccess) < 2 { return false }
+        if renewal && (code == 401 || code == 404), let (bytes, response) = await load(Self.bridgeURL, key: key),
+           response.statusCode == 200, response.value(forHTTPHeaderField: "Content-Type") == "image/jpeg",
+           !Task.isCancelled {
+            let stamp = response.value(forHTTPHeaderField: "X-ICTHub-Captured-At").flatMap(UInt64.init)
+            return enqueue([Frame(stamp: stamp ?? displayedStamp + 1, bytes: bytes)])
+        }
+        guard !Task.isCancelled, Date().timeIntervalSince(lastSuccess) >= 2 else { return false }
         frame = nil
-        switch (result?.1 as? HTTPURLResponse)?.statusCode {
-        case 401: status = "请重新登录打印账号"
-        case 403: status = "任务暂无画面权限"
+        switch code {
+        case 401: status = "正在确认画面权限"
+        case 403: status = "等待任务画面"
         case 404: status = "网关尚未启用摄像头"
         case 503: status = "等待摄像头上线"
         default: status = "画面连接中断"
         }
         return false
+    }
+
+    private func enqueue(_ frames: [Frame]) -> Bool {
+        guard !frames.isEmpty else { return false }
+        var known = Set(pending.map(\.stamp))
+        for frame in frames where frame.stamp > displayedStamp && known.insert(frame.stamp).inserted {
+            pending.append(frame)
+        }
+        pending.sort { $0.stamp < $1.stamp }
+        if pending.count > 6 { pending.removeFirst(pending.count - 6) }
+        lastSuccess = Date()
+        return true
+    }
+
+    private static func decode(_ data: Data) -> [Frame] {
+        guard data.count <= 512 * 1024 else { return [] }
+        let bytes = [UInt8](data)
+        var offset = 0
+        var result: [Frame] = []
+        while bytes.count - offset >= 12 && result.count < 6 {
+            let stamp = bytes[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            let length = bytes[(offset + 8)..<(offset + 12)].reduce(0) { ($0 << 8) | Int($1) }
+            offset += 12
+            guard length >= 4, length <= 256 * 1024, length <= bytes.count - offset else { return [] }
+            result.append(Frame(stamp: stamp, bytes: Data(bytes[offset..<(offset + length)])))
+            offset += length
+        }
+        return offset == bytes.count ? result : []
     }
 }

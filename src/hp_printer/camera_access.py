@@ -9,9 +9,12 @@ from .ipp import Attribute, parse, request
 MONITOR_HEADER = "X-ICTHub-Print-Monitor"
 FRAME_TIME_HEADER = "X-ICTHub-Captured-At"
 CAMERA_FRAME_PATH = "/v1/print-camera/frame"
+CAMERA_BATCH_PATH = "/v1/print-camera/batch"
 LOCAL_CAMERA_FRAME = "http://127.0.0.1:8766/job-frame"
+LOCAL_CAMERA_BATCH = "http://127.0.0.1:8766/job-batch"
 PRIVATE_FRAME = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
 MAX_FRAME_BYTES = 256 * 1024
+MAX_BATCH_BYTES = 512 * 1024
 
 
 def monitor_key(headers):
@@ -23,6 +26,21 @@ class CameraAccess:
     def __init__(self, cups_url):
         self.cups_url = cups_url
         self.jobs = {}
+        self.devices = {}
+
+    def authorize_device(self, owner, device, expires):
+        if not device or not isinstance(expires, (int, float)):
+            return
+        self.devices.pop(device, None)
+        self.devices[device] = (owner, min(expires, time.time() + 120))
+        while len(self.devices) > 256:
+            del self.devices[next(iter(self.devices))]
+
+    def device_owner(self, device):
+        session = self.devices.get(device)
+        if session and session[1] > time.time():
+            return session[0]
+        return None
 
     def created(self, job_id, owner, device, ready):
         if device:

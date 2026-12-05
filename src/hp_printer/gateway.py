@@ -11,9 +11,12 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from . import __version__
 from .auth import AuthError, TokenVerifier, owner_key
 from .camera_access import (
+    CAMERA_BATCH_PATH,
     CAMERA_FRAME_PATH,
     FRAME_TIME_HEADER,
+    LOCAL_CAMERA_BATCH,
     LOCAL_CAMERA_FRAME,
+    MAX_BATCH_BYTES,
     MAX_FRAME_BYTES,
     PRIVATE_FRAME,
     CameraAccess,
@@ -112,9 +115,12 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             return Response(status_code=404, headers=PRIVATE_FRAME)
         claims = await asyncio.to_thread(identity, req)
         client = req.app.state.http
+        owner = owner_key(claims)
+        device = monitor_key(req.headers)
         try:
-            if not await camera_access.has_active_job(client, owner_key(claims), monitor_key(req.headers)):
+            if not await camera_access.has_active_job(client, owner, device):
                 return Response(status_code=403, headers=PRIVATE_FRAME)
+            camera_access.authorize_device(owner, device, claims.get("exp"))
             async with client.stream("GET", LOCAL_CAMERA_FRAME, timeout=3) as frame:
                 if frame.status_code != 200 or frame.headers.get("Content-Type") != "image/jpeg":
                     return Response(status_code=503, headers=PRIVATE_FRAME)
@@ -126,6 +132,32 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 captured_at = frame.headers.get(FRAME_TIME_HEADER, "")
             headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
             return Response(bytes(data), media_type="image/jpeg", headers=headers)
+        except (httpx.HTTPError, IPPError):
+            return Response(status_code=503, headers=PRIVATE_FRAME)
+
+    @app.get(CAMERA_BATCH_PATH)
+    async def camera_batch(req: Request):
+        if not config.job_camera:
+            return Response(status_code=404, headers=PRIVATE_FRAME)
+        device = monitor_key(req.headers)
+        owner = camera_access.device_owner(device)
+        if owner is None:
+            return Response(status_code=401, headers=PRIVATE_FRAME)
+        client = req.app.state.http
+        try:
+            if not await camera_access.has_active_job(client, owner, device):
+                return Response(status_code=403, headers=PRIVATE_FRAME)
+            async with client.stream("GET", LOCAL_CAMERA_BATCH, timeout=3) as batch:
+                if batch.status_code != 200 or batch.headers.get("Content-Type") != "application/octet-stream":
+                    return Response(status_code=503, headers=PRIVATE_FRAME)
+                data = bytearray()
+                async for chunk in batch.aiter_bytes():
+                    if len(data) + len(chunk) > MAX_BATCH_BYTES:
+                        return Response(status_code=502, headers=PRIVATE_FRAME)
+                    data.extend(chunk)
+            if camera_access.device_owner(device) != owner or not await camera_access.has_active_job(client, owner, device):
+                return Response(status_code=403, headers=PRIVATE_FRAME)
+            return Response(bytes(data), media_type="application/octet-stream", headers=PRIVATE_FRAME)
         except (httpx.HTTPError, IPPError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
 
@@ -194,7 +226,9 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 if new_id:
                     owners.record(new_id, owner)
                     if config.job_camera:
-                        camera_access.created(new_id, owner, monitor_key(req.headers), incoming.code == 0x0002)
+                        device = monitor_key(req.headers)
+                        camera_access.created(new_id, owner, device, incoming.code == 0x0002)
+                        camera_access.authorize_device(owner, device, claims.get("exp"))
                     log.info("accepted job=%s owner=%s", new_id, owner)
             if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
                     and incoming.values(b"last-document", 1) == [b"\x01"]):

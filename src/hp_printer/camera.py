@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .camera_access import FRAME_TIME_HEADER, MAX_FRAME_BYTES
+from .camera_access import FRAME_TIME_HEADER, MAX_BATCH_BYTES, MAX_FRAME_BYTES
 from .config import GatewayConfig
 from .ipp import MAX_ATTRIBUTES, Attribute, IPPError, Message, parse, request
 
@@ -257,6 +257,32 @@ def create_camera_app(state_dir: Path, *, transport=None, capture=None):
                                 headers={**PRIVATE, FRAME_TIME_HEADER: str(captured_at)})
         except (OSError, ValueError, httpx.HTTPError, TimeoutError):
             pass  # The client retries while its job remains active, including camera warm-up.
+        return Response(status_code=503, headers=PRIVATE)
+
+    @app.get("/job-batch")
+    async def job_batch(req: Request):
+        if not capture:
+            return Response(status_code=404, headers=PRIVATE)
+        data = bytearray()
+        last_frame = 0
+        try:
+            await capture.wake()
+            async with asyncio.timeout(2):
+                for index in range(6):
+                    if index:
+                        await asyncio.sleep(0.11)
+                    frame, captured_at = await get_camera_frame(req.app.state.http)
+                    if captured_at <= last_frame:
+                        continue
+                    if len(frame) > MAX_FRAME_BYTES or len(data) + len(frame) + 12 > MAX_BATCH_BYTES:
+                        break
+                    data.extend(struct.pack("!QI", captured_at, len(frame)))
+                    data.extend(frame)
+                    last_frame = captured_at
+        except (OSError, ValueError, httpx.HTTPError, TimeoutError):
+            pass
+        if data:
+            return Response(bytes(data), media_type="application/octet-stream", headers=PRIVATE)
         return Response(status_code=503, headers=PRIVATE)
 
     @app.get("/stream")
