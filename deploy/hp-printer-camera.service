@@ -1,0 +1,17 @@
+[Unit]
+Description=ICTHub printer camera monitor
+After=cups.service hp-printer-camera-capture.service
+Wants=hp-printer-camera-capture.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=hp-printer-camera
+StateDirectoryMode=0700
+ExecStart=/opt/hp-printer/current/.venv/bin/hp-printer camera --state-dir /var/lib/hp-printer-camera
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

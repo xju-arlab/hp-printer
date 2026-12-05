@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>打印机监看</title>
+<style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #e9eef0; color: #172228; }
+    main { max-width: 880px; padding: clamp(18px, 5vw, 48px); margin: auto; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    h1 { font-size: clamp(1.65rem, 4vw, 2.35rem); margin: 0 0 6px; }
+    p { margin: 0; }
+    button { font: inherit; color: inherit; background: transparent; border: 1px solid #7c8d96; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+    button[aria-pressed="true"] { background: #155e75; border-color: #155e75; color: white; }
+    figure { margin: 24px 0 0; border-radius: 12px; overflow: hidden; background: #182329; color: #edf4f7; }
+    .viewport { position: relative; aspect-ratio: 16 / 9; display: grid; place-items: center; background: #10191e; }
+    .viewport img { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+    .viewport p { padding: 12px; text-align: center; color: #c4d3d9; }
+    figcaption { display: flex; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; padding: 13px 16px; }
+    #source { font-weight: 650; }
+    time { color: #c4d3d9; }
+    @media (prefers-color-scheme: dark) {
+        body { background: #202b31; color: #edf4f7; }
+    }
+</style>
+<main>
+    <header>
+        <div>
+            <h1>打印机监看</h1>
+            <p id="printer" role="status">正在读取打印机状态…</p>
+        </div>
+        <button id="mode" type="button" aria-pressed="false">仅看尾图</button>
+    </header>
+    <figure>
+        <div class="viewport">
+            <img id="picture" alt="打印机出纸口" hidden>
+            <p id="placeholder">正在连接摄像头…</p>
+        </div>
+        <figcaption>
+            <span id="source" role="status">正在连接</span>
+            <time id="captured" hidden></time>
+        </figcaption>
+    </figure>
+</main>
+<script>
+    const printer = document.querySelector('#printer');
+    const mode = document.querySelector('#mode');
+    const picture = document.querySelector('#picture');
+    const placeholder = document.querySelector('#placeholder');
+    const source = document.querySelector('#source');
+    const captured = document.querySelector('#captured');
+    let status = null;
+    let pageConnected = false;
+    let tailOnly = false;
+    let retryLiveAt = 0;
+    let shown = '';
+    let failedPhoto = '';
+
+    function render() {
+        const live = pageConnected && status?.cameraOnline && !tailOnly && Date.now() >= retryLiveAt;
+        const photoTime = status?.tailCapturedAt;
+        const photo = photoTime ? `/tail.jpg?v=${photoTime}` : '';
+        const url = live ? '/stream' : photo === failedPhoto ? '' : photo;
+        if (url !== shown) {
+            shown = url;
+            if (url) picture.src = url;
+            else picture.removeAttribute('src');
+        }
+        picture.hidden = !url;
+        placeholder.hidden = Boolean(url);
+        placeholder.textContent = photo ? '暂时无法载入尾图' : '打印任务完成后，这里会显示一张尾图';
+        source.textContent = live ? '实时画面' : tailOnly ? '打印尾图' :
+            pageConnected ? '直播暂不可用 · 打印尾图' : '监看连接中断 · 打印尾图';
+        captured.hidden = live || !photo;
+        if (photo) {
+            const date = new Date(photoTime * 1000);
+            captured.dateTime = date.toISOString();
+            captured.textContent = `拍摄于 ${date.toLocaleString('zh-CN', { hour12: false })}`;
+        }
+    }
+
+    picture.addEventListener('error', () => {
+        if (shown === '/stream') retryLiveAt = Date.now() + 15000;
+        else failedPhoto = shown;
+        render();
+    });
+
+    mode.addEventListener('click', () => {
+        tailOnly = !tailOnly;
+        mode.setAttribute('aria-pressed', String(tailOnly));
+        retryLiveAt = 0;
+        failedPhoto = '';
+        render();
+    });
+
+    async function refresh() {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+            const response = await fetch('/status', { signal: controller.signal });
+            if (!response.ok) throw new Error('Status unavailable');
+            status = await response.json();
+            pageConnected = true;
+            failedPhoto = '';
+            printer.textContent = status.printer
+                ? `${status.printer.stateLabel} · ${status.printer.paperLabel}`
+                : '打印机状态暂不可读';
+        } catch {
+            pageConnected = false;
+            printer.textContent = '打印机状态暂不可读';
+        } finally {
+            clearTimeout(timeout);
+            render();
+            setTimeout(refresh, 5000);
+        }
+    }
+
+    refresh();
+</script>
+</html>

@@ -27,6 +27,18 @@ def serve(config: Path | None = typer.Option(None, "--config")):
 
 
 @app.command()
+def camera(
+    state_dir: Path = typer.Option(Path(".runtime/camera")),
+    port: int = typer.Option(8766, min=1, max=65535),
+):
+    """Serve the printer camera view on loopback for local or SSH access."""
+    from .camera import create_camera_app
+
+    uvicorn.run(create_camera_app(state_dir), host="127.0.0.1", port=port,
+                access_log=False, proxy_headers=False)
+
+
+@app.command()
 def doctor():
     """Read the existing local CUPS queue; never submit a document."""
     import json

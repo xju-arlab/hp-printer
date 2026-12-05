@@ -30,4 +30,4 @@ macOS 应用可查看本机最近 5 个任务，窗口在前台时每 15 秒更�
 
 ## 文档
 
-[安装与运维](docs/09-windows-release.md) · [状态 API](docs/10-status-api.md) · [开发计划](docs/README.md) · [进度与验收](docs/progress.md)
+[安装与运维](docs/09-windows-release.md) · [状态 API](docs/10-status-api.md) · [USB 摄像头监看](docs/11-camera.md) · [开发计划](docs/README.md) · [进度与验收](docs/progress.md)
