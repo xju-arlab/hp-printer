@@ -55,16 +55,34 @@ final class MonitorCamera: ObservableObject {
 
     private func playFrames() async {
         let clock = ContinuousClock()
+        let interval: Duration = .nanoseconds(41_666_667)
+        var nextFrame = clock.now
+        var bufferedSince: ContinuousClock.Instant?
+        var playing = false
         while !Task.isCancelled {
-            let deadline = clock.now.advanced(by: .milliseconds(33))
-            if !pending.isEmpty {
+            let now = clock.now
+            if pending.isEmpty {
+                bufferedSince = nil
+                playing = false
+            } else if !playing {
+                if bufferedSince == nil { bufferedSince = now }
+                if pending.count >= 22 || bufferedSince.map({ $0.duration(to: now) >= .milliseconds(900) }) == true {
+                    playing = true
+                    nextFrame = now
+                }
+            }
+            if playing {
                 let next = pending.removeFirst()
                 if let picture = NSImage(data: next.bytes) {
                     frame = picture
                     displayedStamp = next.stamp
                 }
+                let cadence = pending.count > 40 ? .milliseconds(40) : interval
+                nextFrame = max(nextFrame.advanced(by: cadence), now.advanced(by: .milliseconds(12)))
+            } else {
+                nextFrame = now.advanced(by: .milliseconds(20))
             }
-            try? await clock.sleep(until: deadline)
+            try? await clock.sleep(until: nextFrame)
         }
     }
 
@@ -93,7 +111,8 @@ final class MonitorCamera: ObservableObject {
             return false
         }
         var target = URLComponents(url: Self.batchURL, resolvingAgainstBaseURL: false)!
-        target.queryItems = [URLQueryItem(name: "after", value: String(receivedStamp))]
+        target.queryItems = [URLQueryItem(name: "after", value: String(receivedStamp)),
+                             URLQueryItem(name: "limit", value: "48")]
         let batch = await load(target.url!, key: key)
         let code = batch?.1.statusCode
         guard !Task.isCancelled else { return false }
@@ -127,7 +146,7 @@ final class MonitorCamera: ObservableObject {
             pending.append(frame)
         }
         pending.sort { $0.stamp < $1.stamp }
-        if pending.count > 24 { pending.removeFirst(pending.count - 24) }
+        if pending.count > 60 { pending.removeFirst(pending.count - 60) }
         if let latest = frames.map(\.stamp).max() { receivedStamp = max(receivedStamp, latest) }
         lastSuccess = Date()
         return true
@@ -138,7 +157,7 @@ final class MonitorCamera: ObservableObject {
         let bytes = [UInt8](data)
         var offset = 0
         var result: [Frame] = []
-        while bytes.count - offset >= 12 && result.count < 24 {
+        while bytes.count - offset >= 12 && result.count < 48 {
             let stamp = bytes[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
             let length = bytes[(offset + 8)..<(offset + 12)].reduce(0) { ($0 << 8) | Int($1) }
             offset += 12

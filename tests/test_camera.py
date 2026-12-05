@@ -58,6 +58,9 @@ def test_recent_camera_frames_honor_cursor_without_breaking_older_clients(monkey
         assert [stamp for stamp, _image in current] == list(range(8, 32))
         next_batch = await capture.frames_after(None, 29)
         assert [stamp for stamp, _image in next_batch] == [30, 31]
+        capture.frames.extend((now, stamp, JPEG) for stamp in range(32, 70))
+        buffered = await capture.frames_after(None, 2, limit=48, since=now - 1)
+        assert [stamp for stamp, _image in buffered] == list(range(3, 51))
         await capture.stop()
         assert not capture.frames
 

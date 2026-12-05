@@ -16,6 +16,7 @@ PRIVATE_FRAME = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "s
 MAX_FRAME_BYTES = 256 * 1024
 MAX_BATCH_BYTES = 512 * 1024
 MAX_BATCH_FRAMES = 24
+MAX_BUFFERED_BATCH_FRAMES = 48
 MAX_FRAME_CURSOR = (1 << 63) - 1
 
 
@@ -46,7 +47,8 @@ class CameraAccess:
 
     def created(self, job_id, owner, device, ready):
         if device:
-            self.jobs[job_id] = (owner, device, ready, time.monotonic() + 2 * 3600)
+            now = time.monotonic()
+            self.jobs[job_id] = (owner, device, ready, now + 2 * 3600, now)
             while len(self.jobs) > 256:
                 del self.jobs[next(iter(self.jobs))]
         else:
@@ -54,12 +56,12 @@ class CameraAccess:
 
     def document_sent(self, job_id, owner, device):
         entry = self.jobs.get(job_id)
-        if entry and entry[:2] == (owner, device):
-            self.jobs[job_id] = (*entry[:2], True, entry[3])
+        if entry and entry[:2] == (owner, device) and not entry[2]:
+            self.jobs[job_id] = (*entry[:2], True, entry[3], time.monotonic())
 
-    async def has_active_job(self, client, owner, device):
+    async def active_job_since(self, client, owner, device):
         if not device:
-            return False
+            return None
         now = time.monotonic()
         for job_id, grant in reversed(list(self.jobs.items())):
             if grant[3] <= now:
@@ -90,7 +92,7 @@ class CameraAccess:
                 continue
             state = struct.unpack("!i", states[0])[0]
             if 3 <= state <= 6:
-                return True
+                return grant[4]
             if state in (7, 8, 9):
                 del self.jobs[job_id]
-        return False
+        return None

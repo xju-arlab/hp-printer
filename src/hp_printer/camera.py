@@ -18,6 +18,7 @@ from .camera_access import (
     FRAME_TIME_HEADER,
     MAX_BATCH_BYTES,
     MAX_BATCH_FRAMES,
+    MAX_BUFFERED_BATCH_FRAMES,
     MAX_FRAME_BYTES,
     MAX_FRAME_CURSOR,
 )
@@ -43,7 +44,7 @@ class OnDemandCapture:
         self.lock = asyncio.Lock()
         self.process = None
         self.last_request = 0.0
-        self.frames = deque(maxlen=36)
+        self.frames = deque(maxlen=96)
         self.frame_ready = asyncio.Event()
         self.reader = None
 
@@ -69,11 +70,11 @@ class OnDemandCapture:
                 pass  # The device may still be completing its first exposure.
             await asyncio.sleep(0.10)
 
-    async def frames_after(self, client, after):
+    async def frames_after(self, client, after, *, limit=MAX_BATCH_FRAMES, since=0):
         await self.wake(client)
 
         def fresh():
-            cutoff = time.monotonic() - 1.1
+            cutoff = max(since, time.monotonic() - (3.2 if limit > MAX_BATCH_FRAMES else 1.1))
             return [(stamp, image) for received, stamp, image in self.frames
                     if received >= cutoff and stamp > (after or 0)]
 
@@ -84,7 +85,11 @@ class OnDemandCapture:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.frame_ready.wait(), timeout=0.25)
             frames = fresh()
-        return frames[-(6 if after is None else MAX_BATCH_FRAMES):]
+        if after is None:
+            return frames[-6:]
+        if after == 0 or limit <= MAX_BATCH_FRAMES:
+            return frames[-limit:]
+        return frames[:limit]
 
     async def configure_device(self):
         try:
@@ -349,24 +354,26 @@ def create_camera_app(state_dir: Path, *, transport=None, capture=None):
         return Response(status_code=503, headers=PRIVATE)
 
     @app.get("/job-batch")
-    async def job_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR)):
+    async def job_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR),
+                        limit: int = Query(MAX_BATCH_FRAMES, ge=1, le=MAX_BUFFERED_BATCH_FRAMES),
+                        since: float = Query(0, ge=0)):
         if not capture:
             return Response(status_code=404, headers=PRIVATE)
         try:
-            frames = await capture.frames_after(req.app.state.http, after)
+            frames = await capture.frames_after(req.app.state.http, after, limit=limit, since=since)
         except OSError:
             return Response(status_code=503, headers=PRIVATE)
         if not frames:
             return Response(status_code=204 if capture.frames else 503, headers=PRIVATE)
-        # If the byte budget is reached, preserve the newest frames first.
+        # A resume request can ask for the rest of the sequence in its next batch.
         chunks = []
         total = 0
-        for stamp, image in reversed(frames):
+        for stamp, image in frames:
             total += len(image) + 12
             if total > MAX_BATCH_BYTES:
                 break
             chunks.append(struct.pack("!QI", stamp, len(image)) + image)
-        return Response(b"".join(reversed(chunks)), media_type="application/octet-stream", headers=PRIVATE)
+        return Response(b"".join(chunks), media_type="application/octet-stream", headers=PRIVATE)
 
     @app.get("/stream")
     async def stream(req: Request):

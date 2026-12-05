@@ -1,6 +1,6 @@
 # USB 摄像头监看
 
-树莓派用 µStreamer 采集出纸口画面。有授权任务时，一条本机采集连接把最近约一秒的 JPEG 放进内存。Mac 打印监看窗口通过 Cloudflare Tunnel 的 HTTPS 打印网关按采集顺序请求新帧，一次最多 24 张。客户端缓冲短序列，以采集时间排序和播放，跳过迟到的旧帧。安装并登录后可通过同一个入口在内网和外网查看本机任务。没有合格请求持续取帧时，采集进程退出并释放 USB 摄像头。
+树莓派用 µStreamer 采集出纸口画面。有授权任务时，Pi 在内存中保留最近约三秒的 JPEG。Mac 通过 Cloudflare Tunnel 的 HTTPS 打印网关，从最后收到的帧继续请求，一次最多取回 48 张本任务中的新帧。播放器起播前短暂缓冲，随后按 24 帧/秒的节奏播放可用的新帧。安装并登录后可通过同一个入口在内网和外网查看本机任务。没有合格请求持续取帧时，采集进程退出并释放 USB 摄像头。
 
 ## 本地诊断页面
 
@@ -46,11 +46,11 @@ CAMERA_FPS=5
 ```ini
 CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera-video-index0
 CAMERA_FORMAT=YUYV
-CAMERA_RESOLUTION=640x480
+CAMERA_RESOLUTION=320x240
 CAMERA_FPS=30
 CAMERA_DEVICE_TIMEOUT=5
 CAMERA_FIXED_FPS=1
-CAMERA_JPEG_QUALITY=55
+CAMERA_JPEG_QUALITY=60
 ```
 
 `CAMERA_FIXED_FPS=1` 在唤醒摄像头前关闭该机型的低光自动降帧。需要较长曝光时可将它设为 `0`。

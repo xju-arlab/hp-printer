@@ -17,6 +17,8 @@ from .camera_access import (
     LOCAL_CAMERA_BATCH,
     LOCAL_CAMERA_FRAME,
     MAX_BATCH_BYTES,
+    MAX_BATCH_FRAMES,
+    MAX_BUFFERED_BATCH_FRAMES,
     MAX_FRAME_BYTES,
     MAX_FRAME_CURSOR,
     PRIVATE_FRAME,
@@ -119,7 +121,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
         owner = owner_key(claims)
         device = monitor_key(req.headers)
         try:
-            if not await camera_access.has_active_job(client, owner, device):
+            if await camera_access.active_job_since(client, owner, device) is None:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
             camera_access.authorize_device(owner, device, claims.get("exp"))
             async with client.stream("GET", LOCAL_CAMERA_FRAME, timeout=3) as frame:
@@ -137,7 +139,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             return Response(status_code=503, headers=PRIVATE_FRAME)
 
     @app.get(CAMERA_BATCH_PATH)
-    async def camera_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR)):
+    async def camera_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR),
+                           limit: int = Query(MAX_BATCH_FRAMES, ge=1, le=MAX_BUFFERED_BATCH_FRAMES)):
         if not config.job_camera:
             return Response(status_code=404, headers=PRIVATE_FRAME)
         device = monitor_key(req.headers)
@@ -146,9 +149,12 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             return Response(status_code=401, headers=PRIVATE_FRAME)
         client = req.app.state.http
         try:
-            if not await camera_access.has_active_job(client, owner, device):
+            since = await camera_access.active_job_since(client, owner, device)
+            if since is None:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
-            params = {"after": after} if after is not None else None
+            params = {"limit": limit, "since": since}
+            if after is not None:
+                params["after"] = after
             async with client.stream("GET", LOCAL_CAMERA_BATCH, params=params, timeout=3) as batch:
                 if batch.status_code == 204:
                     return Response(status_code=204, headers=PRIVATE_FRAME)
@@ -159,7 +165,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                     if len(data) + len(chunk) > MAX_BATCH_BYTES:
                         return Response(status_code=502, headers=PRIVATE_FRAME)
                     data.extend(chunk)
-            if camera_access.device_owner(device) != owner or not await camera_access.has_active_job(client, owner, device):
+            if camera_access.device_owner(device) != owner or await camera_access.active_job_since(client, owner, device) != since:
                 return Response(status_code=403, headers=PRIVATE_FRAME)
             return Response(bytes(data), media_type="application/octet-stream", headers=PRIVATE_FRAME)
         except (httpx.HTTPError, IPPError):

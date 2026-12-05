@@ -74,7 +74,8 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
             return httpx.Response(200, content=b"camera jpeg",
                                   headers={"Content-Type": "image/jpeg", FRAME_TIME_HEADER: "123456"})
         if req.url.path == "/job-batch":
-            batch_cursors.append(req.url.params.get("after"))
+            batch_cursors.append((req.url.params.get("after"), req.url.params.get("limit"),
+                                  float(req.url.params["since"])))
             if finish_during_batch:
                 state = 9
             return httpx.Response(200, content=b"camera batch", headers={"Content-Type": "application/octet-stream"})
@@ -124,8 +125,9 @@ def test_frames_require_an_active_job_from_the_same_account_and_device(tmp_path)
 
         assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: other_device}).status_code == 401
         assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device},
-                          params={"after": 123456}).content == b"camera batch"
-        assert batch_cursors == ["123456"]
+                          params={"after": 123456, "limit": 48}).content == b"camera batch"
+        assert batch_cursors[0][:2] == ("123456", "48")
+        assert 0 <= time.monotonic() - batch_cursors[0][2] < 5
         finish_during_batch = True
         assert client.get(CAMERA_BATCH_PATH, headers={MONITOR_HEADER: device}).status_code == 403
 
