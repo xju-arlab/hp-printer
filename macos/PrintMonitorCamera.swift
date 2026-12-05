@@ -66,7 +66,10 @@ final class MonitorCamera: ObservableObject {
                 playing = false
             } else if !playing {
                 if bufferedSince == nil { bufferedSince = now }
-                if pending.count >= 22 || bufferedSince.map({ $0.duration(to: now) >= .milliseconds(900) }) == true {
+                if frame == nil, let first = pending.first {
+                    frame = NSImage(data: first.bytes)
+                }
+                if pending.count >= 32 || bufferedSince.map({ $0.duration(to: now) >= .milliseconds(1700) }) == true {
                     playing = true
                     nextFrame = now
                 }
