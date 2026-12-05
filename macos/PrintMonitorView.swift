@@ -132,17 +132,33 @@ struct PrintMonitorView: View {
                 .foregroundStyle(Color(red: 0.69, green: 0.75, blue: 0.83))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if camera.frame != nil {
-                Circle().fill(camera.active ? mint : secondary)
-                    .frame(width: 7, height: 7)
-                    .padding(5)
-                    .background(.black.opacity(0.72), in: Circle())
+            if camera.frame != nil && camera.active {
+                liveDot
                     .padding(9)
-                    .accessibilityLabel(camera.active ? "实时画面" : "最后画面")
+                    .accessibilityLabel("实时画面")
             }
         }
         .frame(height: Self.cameraHeight)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var liveDot: some View {
+        Group {
+            if reduceMotion {
+                Circle().fill(mint).frame(width: 8, height: 8)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    let period = 1.8
+                    let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period)
+                    let pulse = (1 - cos(phase / period * 2 * .pi)) / 2
+                    Circle().fill(mint)
+                        .frame(width: 8, height: 8)
+                        .scaleEffect(0.9 + pulse * 0.2)
+                        .opacity(0.82 + pulse * 0.18)
+                }
+            }
+        }
+        .frame(width: 16, height: 16)
     }
 
     private var telemetryCard: some View {
