@@ -26,8 +26,8 @@ from .camera_access import (
     CameraAccess,
     monitor_key,
 )
-from .campus_peer import CAMPUS_PATH, CAMPUS_SOCKET, enroll_peer, valid_key
-from .config import MAX_DOCUMENT_BYTES, MAX_PRINT_REQUEST_BYTES, GatewayConfig
+from .campus_peer import CAMPUS_SOCKET, enroll_peer, valid_key
+from .config import CAMPUS_PATH, MAX_DOCUMENT_BYTES, MAX_PRINT_REQUEST_BYTES, GatewayConfig
 from .ipp import (
     CREATE_OPERATIONS,
     JOB_OPERATIONS,

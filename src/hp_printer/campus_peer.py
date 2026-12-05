@@ -15,7 +15,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 log = logging.getLogger(__name__)
-CAMPUS_PATH = "/v1/campus-peer"
 CAMPUS_SOCKET = Path("/run/hp-printer-campus/peers.sock")
 
 

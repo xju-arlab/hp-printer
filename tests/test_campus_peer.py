@@ -5,8 +5,8 @@ from dataclasses import replace
 from fastapi.testclient import TestClient
 from test_gateway import Verifier
 
-from hp_printer.campus_peer import CAMPUS_PATH, PeerRegistry
-from hp_printer.config import GatewayConfig
+from hp_printer.campus_peer import PeerRegistry
+from hp_printer.config import CAMPUS_PATH, GatewayConfig
 from hp_printer.gateway import create_app
 
 

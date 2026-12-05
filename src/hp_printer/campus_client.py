@@ -12,8 +12,7 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from .auth import AuthError
-from .campus_peer import CAMPUS_PATH
-from .config import PUBLIC_URL
+from .config import CAMPUS_PATH, PUBLIC_URL
 from .lan import LAN_GATEWAY_URL, lan_tls
 
 

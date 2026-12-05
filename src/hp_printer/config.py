@@ -8,6 +8,7 @@ ISSUER = "https://auth.icthub.top/application/o/hp-printer/"
 CLIENT_ID = "icthub-hp-printer-windows"
 REQUIRED_GROUP = "hp-printer-users"
 PUBLIC_URL = "https://hp.icthub.top"
+CAMPUS_PATH = "/v1/campus-peer"
 LOCAL_PORT = 18765
 CALLBACK_PORT = 18766
 PRINTER_PATH = f"/printers/{QUEUE}"
