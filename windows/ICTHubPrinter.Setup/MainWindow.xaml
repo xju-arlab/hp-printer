@@ -67,14 +67,13 @@
         <StackPanel x:Name="PasswordPanel" Visibility="Collapsed" Margin="0,0,0,18">
           <Label Content="密码" Target="{Binding ElementName=Password}" Padding="0,0,0,7"/>
           <PasswordBox x:Name="Password" MaxLength="4096" AutomationProperties.Name="密码"/>
-          <TextBlock x:Name="RegistrationPasswordHint" Text="至少 8 位，包含字母和数字" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,6,0,0" Visibility="Collapsed"/>
         </StackPanel>
-        <StackPanel x:Name="PasswordRepeatPanel" Visibility="Collapsed" Margin="0,0,0,18">
-          <Label Content="确认密码" Target="{Binding ElementName=PasswordRepeat}" Padding="0,0,0,7"/>
-          <PasswordBox x:Name="PasswordRepeat" MaxLength="4096" AutomationProperties.Name="确认密码"/>
+        <StackPanel x:Name="EmailCodePanel" Visibility="Collapsed" Margin="0,0,0,18">
+          <Label Content="邮箱验证码" Target="{Binding ElementName=EmailCode}" Padding="0,0,0,7"/>
+          <TextBox x:Name="EmailCode" MaxLength="32" AutomationProperties.Name="邮箱验证码"/>
         </StackPanel>
         <StackPanel x:Name="CodePanel" Visibility="Collapsed" Margin="0,0,0,18">
-          <Label Content="验证码" Target="{Binding ElementName=Code}" Padding="0,0,0,7"/>
+          <Label Content="认证器验证码" Target="{Binding ElementName=Code}" Padding="0,0,0,7"/>
           <PasswordBox x:Name="Code" MaxLength="128" AutomationProperties.Name="动态验证码(Authenticator)"/>
         </StackPanel>
         <Border x:Name="DetailPanel" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Padding="16" Visibility="Collapsed" Margin="0,0,0,18">
@@ -89,7 +88,7 @@
         </StackPanel>
         <Button x:Name="SavedLogin" Content="使用已登录账号" Click="SavedLogin_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Left" Padding="0,10" Margin="0,6,0,0"/>
         <Button x:Name="RegisterButton" Content="注册账号" Click="Register_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Left" Padding="0,8" Margin="0,4,0,0" Visibility="Collapsed"/>
-        <Button x:Name="ResendButton" Content="重新发送邮件" Click="Resend_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Left" Padding="0,8" Margin="0,4,0,0" Visibility="Collapsed"/>
+        <Button x:Name="ResendButton" Content="重新发送验证码" Click="Resend_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Left" Padding="0,8" Margin="0,4,0,0" Visibility="Collapsed"/>
       </StackPanel>
     </ScrollViewer>
   </Grid>

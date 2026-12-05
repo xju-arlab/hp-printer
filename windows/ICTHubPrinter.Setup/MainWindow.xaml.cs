@@ -32,6 +32,7 @@ public partial class MainWindow : Window
 
     private void Page(string next, string heading, string description, string primary)
     {
+        if (stage != next) EmailCode.Clear();
         stage = next;
         Heading.Text = heading;
         Description.Text = description;
@@ -39,8 +40,8 @@ public partial class MainWindow : Window
         Primary.Content = primary;
         Secondary.Content = "返回";
         Secondary.Visibility = Visibility.Visible;
-        UsernamePanel.Visibility = PasswordPanel.Visibility = CodePanel.Visibility = Visibility.Collapsed;
-        EmailPanel.Visibility = PasswordRepeatPanel.Visibility = RegistrationPasswordHint.Visibility = Visibility.Collapsed;
+        UsernamePanel.Visibility = PasswordPanel.Visibility = CodePanel.Visibility = EmailCodePanel.Visibility = Visibility.Collapsed;
+        EmailPanel.Visibility = Visibility.Collapsed;
         RegisterButton.Visibility = ResendButton.Visibility = Visibility.Collapsed;
         UsernameLabel.Content = "账号或邮箱";
         Username.MaxLength = 254;
@@ -52,7 +53,7 @@ public partial class MainWindow : Window
     {
         Password.Clear();
         Code.Clear();
-        PasswordRepeat.Clear();
+        EmailCode.Clear();
     }
 
     private void Detail(string text)
@@ -78,8 +79,8 @@ public partial class MainWindow : Window
         busy = true;
         changingInstallation = installation;
         Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = false;
-        Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = false;
-        Email.IsEnabled = PasswordRepeat.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = false;
+        Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = false;
+        Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = false;
         ErrorText.Text = "";
         Progress.Visibility = Visibility.Visible;
         try { await action(); }
@@ -89,8 +90,8 @@ public partial class MainWindow : Window
         {
             busy = changingInstallation = false;
             Primary.IsEnabled = Secondary.IsEnabled = SavedLogin.IsEnabled = StatusButton.IsEnabled = UninstallButton.IsEnabled = true;
-            Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = true;
-            Email.IsEnabled = PasswordRepeat.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = true;
+            Username.IsEnabled = Password.IsEnabled = Code.IsEnabled = EmailCode.IsEnabled = true;
+            Email.IsEnabled = RegisterButton.IsEnabled = ResendButton.IsEnabled = true;
             Progress.Visibility = Visibility.Collapsed;
             ProgressText.Text = "";
             FocusLoginInput();
@@ -102,10 +103,9 @@ public partial class MainWindow : Window
         if (stage == "registration")
         {
             if (string.IsNullOrWhiteSpace(Username.Text)) Username.Focus();
-            else if (string.IsNullOrWhiteSpace(Email.Text)) Email.Focus();
-            else if (Password.Password.Length == 0) Password.Focus();
-            else PasswordRepeat.Focus();
+            else Email.Focus();
         }
+        else if (stage == "email-code" || stage == "registration-code") EmailCode.Focus();
         else if (stage == "code") Code.Focus();
         else if (stage == "password" || (stage == "identity" && PasswordPanel.IsVisible && !string.IsNullOrWhiteSpace(Username.Text))) Password.Focus();
         else if (stage == "identity") Username.Focus();
@@ -126,30 +126,53 @@ public partial class MainWindow : Window
         switch (next)
         {
             case "identity":
-                Page(next, "登录", "", "登录");
+                var hasPassword = Flag(result, "password");
+                Page(
+                    next,
+                    "登录",
+                    hasPassword ? "" : "普通用户通过邮箱验证码免密登录，管理员需输入密码与认证器。",
+                    hasPassword ? "登录" : "继续"
+                );
                 UsernamePanel.Visibility = Visibility.Visible;
-                if (Flag(result, "password")) PasswordPanel.Visibility = Visibility.Visible;
+                if (hasPassword) PasswordPanel.Visibility = Visibility.Visible;
                 RegisterButton.Visibility = Visibility.Visible;
                 break;
             case "registration":
-                Page(next, "注册账号", "", "注册");
+                Page(next, "注册账号", "填写用户名和邮箱，通过邮箱验证码完成注册，无需设置密码。", "发送验证码");
                 UsernameLabel.Content = "用户名";
                 Username.MaxLength = 32;
-                UsernamePanel.Visibility = EmailPanel.Visibility = PasswordPanel.Visibility = PasswordRepeatPanel.Visibility = Visibility.Visible;
-                RegistrationPasswordHint.Visibility = Visibility.Visible;
+                UsernamePanel.Visibility = EmailPanel.Visibility = Visibility.Visible;
                 break;
-            case "registration-email":
-                ClearLoginInputs();
-                Page(next, "验证邮箱", "点击邮件中的验证链接，完成后返回登录。", "已验证，登录");
-                Detail(Email.Text.Trim());
+            case "registration-code":
+                var regEmail = Text(result, "email");
+                var regDisplay = string.IsNullOrEmpty(regEmail) ? Email.Text.Trim() : regEmail;
+                Page(next, "验证邮箱", "已发送 6 位邮箱验证码，请输入后完成注册。", "完成注册");
+                if (!string.IsNullOrEmpty(regDisplay)) Detail(regDisplay);
+                EmailCodePanel.Visibility = Visibility.Visible;
                 ResendButton.Visibility = Visibility.Visible;
                 break;
+            case "registration-complete":
+                ClearLoginInputs();
+                Page(next, "注册完成", "邮箱验证已完成，请点击下方按钮登录并授权打印。", "立即登录");
+                if (!string.IsNullOrWhiteSpace(Email.Text))
+                {
+                    Username.Text = Email.Text.Trim();
+                    Detail(Username.Text);
+                }
+                break;
+            case "email-code":
+                var masked = Text(result, "email");
+                Page(next, "邮箱验证码", "已发送 6 位邮箱验证码，请输入后完成登录。", "登录");
+                if (!string.IsNullOrEmpty(masked)) Detail(masked);
+                EmailCodePanel.Visibility = Visibility.Visible;
+                if (Flag(result, "can_resend")) ResendButton.Visibility = Visibility.Visible;
+                break;
             case "password":
-                Page(next, "输入密码", "", "继续");
+                Page(next, "管理员密码", "请输入管理员账号密码。", "继续");
                 PasswordPanel.Visibility = Visibility.Visible;
                 break;
             case "code":
-                Page(next, "动态验证码(Authenticator)", "", "验证");
+                Page(next, "动态验证码(Authenticator)", "请输入认证器中的 6 位动态验证码。", "验证");
                 CodePanel.Visibility = Visibility.Visible;
                 break;
             case "consent":
@@ -186,20 +209,29 @@ public partial class MainWindow : Window
             case "registration":
                 if (string.IsNullOrWhiteSpace(Username.Text)) { ErrorText.Text = "请输入用户名。"; return; }
                 if (string.IsNullOrWhiteSpace(Email.Text)) { ErrorText.Text = "请输入邮箱。"; return; }
-                if (Password.Password.Length == 0) { ErrorText.Text = "请输入密码。"; return; }
-                if (PasswordRepeat.Password != Password.Password) { ErrorText.Text = "两次密码不一致。"; return; }
+                EmailCode.Clear();
                 await Execute(async () => ShowChallenge(await Send("submit-registration", new
                 {
                     username = Username.Text, email = Email.Text,
-                    password = Password.Password, password_repeat = PasswordRepeat.Password,
                 })));
                 break;
-            case "registration-email": await StartLogin(); break;
+            case "registration-code":
+                if (string.IsNullOrWhiteSpace(EmailCode.Text)) { ErrorText.Text = "请输入邮箱验证码。"; return; }
+                await Execute(async () => ShowChallenge(await Send("verify-registration", new
+                {
+                    code = EmailCode.Text,
+                })));
+                break;
+            case "registration-complete":
+                await StartLogin();
+                break;
             case "identity":
+            case "email-code":
             case "password":
             case "code":
             case "consent":
                 if (stage == "identity" && string.IsNullOrWhiteSpace(Username.Text)) { ErrorText.Text = "请输入账号或邮箱。"; return; }
+                if (stage == "email-code" && string.IsNullOrWhiteSpace(EmailCode.Text)) { ErrorText.Text = "请输入邮箱验证码。"; return; }
                 if (PasswordPanel.IsVisible && Password.Password.Length == 0) { ErrorText.Text = "请输入密码。"; return; }
                 if (stage == "code" && Code.Password.Length == 0) { ErrorText.Text = "请输入动态验证码。"; return; }
                 await Execute(async () =>
@@ -209,6 +241,7 @@ public partial class MainWindow : Window
                     object values = stage switch
                     {
                         "identity" => new { username = Username.Text, password = PasswordPanel.IsVisible ? Password.Password : "" },
+                        "email-code" => new { code = EmailCode.Text },
                         "password" => new { password = Password.Password },
                         "code" => new { code = Code.Password },
                         "consent" => new { accept = true },
@@ -257,7 +290,9 @@ public partial class MainWindow : Window
         ShowChallenge(await Send("start-registration"));
     });
     private async void Resend_Click(object sender, RoutedEventArgs e) =>
-        await Execute(async () => ShowChallenge(await Send("resend-registration")));
+        await Execute(async () => ShowChallenge(await Send(
+            stage == "email-code" ? "resend-login-code" : "resend-registration"
+        )));
     private async void Status_Click(object sender, RoutedEventArgs e) => await ShowStatus();
     private void Uninstall_Click(object sender, RoutedEventArgs e) => ShowUninstall();
 
