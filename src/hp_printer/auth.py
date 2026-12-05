@@ -13,7 +13,9 @@ import jwt
 from . import __version__
 from .config import CALLBACK_PORT, CLIENT_ID, ISSUER, REQUIRED_GROUP
 
-SIGNING_KEY_CACHE_SECONDS = 300
+# Keep cached keys valid for 24h so a transient auth.icthub.top hiccup never stalls
+# the print hot path; the gateway still refreshes them proactively every 4 minutes.
+SIGNING_KEY_CACHE_SECONDS = 86400
 SIGNING_KEY_REFRESH_SECONDS = 240
 
 

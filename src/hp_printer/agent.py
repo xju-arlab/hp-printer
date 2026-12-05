@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 import httpx
 import jwt
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 
 from . import __version__
 from .auth import AuthError, refresh_tokens
@@ -52,17 +53,37 @@ log = logging.getLogger("hp_printer.agent")
 
 
 class PacedDocument:
-    """Keep bulk campus uploads from filling the tunnel's short packet queues."""
+    """Keep bulk campus uploads fast while preventing bursts from overflowing the tunnel queue."""
 
     def __init__(self, data):
-        self.data = data
+        self.data = memoryview(data)
 
     async def __aiter__(self):
-        chunk_size = 16 * 1024
+        chunk_size = 32 * 1024
         for offset in range(0, len(self.data), chunk_size):
             if offset:
-                await asyncio.sleep(0.008)
-            yield self.data[offset : offset + chunk_size]
+                await asyncio.sleep(0.003)
+            yield bytes(self.data[offset : offset + chunk_size])
+
+
+class PrintEvents:
+    """Instant local pub/sub to wake ICTHubPrintMonitor the millisecond Cmd+P hits the bridge."""
+
+    def __init__(self):
+        self._listeners: set[asyncio.Queue[str]] = set()
+
+    def subscribe(self) -> asyncio.Queue[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
+        self._listeners.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[str]):
+        self._listeners.discard(queue)
+
+    def notify(self, event: str = "print"):
+        for queue in list(self._listeners):
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(event)
 
 
 async def forward_document(req, transfer):
@@ -88,18 +109,40 @@ async def forward_document(req, transfer):
 class Credentials:
     def __init__(self):
         self.lock = asyncio.Lock()
+        self._tokens: dict | None = None
+        self._expiration: float = 0.0
+
+    def invalidate(self):
+        self._tokens = None
+        self._expiration = 0.0
 
     async def access_token(self):
+        now = time.time()
+        if self._tokens is not None and self._expiration > now + 90:
+            return self._tokens["access_token"]
         async with self.lock:
+            now = time.time()
+            if self._tokens is not None and self._expiration > now + 90:
+                return self._tokens["access_token"]
             try:
-                tokens = load_tokens()
+                tokens = self._tokens if self._tokens is not None else await asyncio.to_thread(load_tokens)
                 # Only used to schedule refresh; gateway verifies the actual signature and policy.
                 expiration = jwt.decode(tokens["access_token"], options={"verify_signature": False})["exp"]
-                if expiration < time.time() + 45:
-                    tokens = await asyncio.to_thread(refresh_tokens, tokens)
-                    save_tokens(tokens)
+                if expiration < now + 90:
+                    # Re-read Keychain first in case the installer/user just re-authenticated.
+                    fresh_stored = await asyncio.to_thread(load_tokens)
+                    fresh_exp = jwt.decode(fresh_stored["access_token"], options={"verify_signature": False})["exp"]
+                    if fresh_exp > expiration:
+                        tokens, expiration = fresh_stored, fresh_exp
+                    if expiration < now + 90:
+                        tokens = await asyncio.to_thread(refresh_tokens, tokens)
+                        await asyncio.to_thread(save_tokens, tokens)
+                        expiration = jwt.decode(tokens["access_token"], options={"verify_signature": False})["exp"]
+                self._tokens = tokens
+                self._expiration = expiration
                 return tokens["access_token"]
             except (OSError, KeyError, ValueError, jwt.PyJWTError, AuthError, httpx.HTTPError) as exc:
+                self.invalidate()
                 raise AuthError("请重新运行安装包登录算法与科研实验室账号。") from exc
 
 
@@ -155,6 +198,7 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
     status = {"route": "unknown", "loginRequired": False}
     camera_key = secrets.token_urlsafe(32) if job_camera else ""
     campus = CampusRelay(directory) if job_camera else None
+    events = PrintEvents()
     lan_client = None
     lan_probed_at = float("-inf")
     lan_probe = asyncio.Lock()
@@ -178,12 +222,22 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         if campus is None or routing.remote_only():
             return None
         async with lan_probe:
-            if lan_client is not None and (lan_client.is_closed or time.monotonic() - lan_probed_at >= 10):
+            if lan_client is not None and (lan_client.is_closed or time.monotonic() - lan_probed_at >= 60):
                 mark_lan(None)
                 return await probe_lan(client)
             if lan_client is None and time.monotonic() - lan_probed_at >= 4:
                 return await probe_lan(client)
         return lan_client
+
+    async def keep_lan_warm(client):
+        if campus is None:
+            return
+        while True:
+            await campus.ready.wait()
+            if not routing.remote_only():
+                async with lan_probe:
+                    await probe_lan(client)
+            await asyncio.sleep(35)
 
     async def probe_lan(client):
         candidates = [asyncio.create_task(check_lan(client, 0.65))]
@@ -233,17 +287,24 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 finally:
                     pending.unlink(missing_ok=True)
         mounts = lan_transports(asynchronous=True) if job_camera else None
-        async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(180, connect=10),
-                                     mounts=mounts, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60),
+            timeout=httpx.Timeout(180, connect=10),
+            mounts=mounts,
+            follow_redirects=False,
+        ) as client:
             app.state.http = client
             enrollment = asyncio.create_task(campus.run(client, credentials.access_token)) if campus else None
+            warmer = asyncio.create_task(keep_lan_warm(client)) if campus else None
             try:
                 yield
             finally:
-                if enrollment is not None:
-                    enrollment.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await enrollment
+                for bg in (warmer, enrollment):
+                    if bg is not None:
+                        bg.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await bg
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -291,6 +352,30 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         captured_at = reply.headers.get(FRAME_TIME_HEADER, "")
         headers = {**PRIVATE_FRAME, FRAME_TIME_HEADER: captured_at} if captured_at else PRIVATE_FRAME
         return Response(reply.content, media_type="image/jpeg", headers=headers)
+
+    @app.get("/v1/print-events")
+    async def print_events(req: Request):
+        if not monitor_authorized(req):
+            return Response(status_code=403, headers=PRIVATE_FRAME)
+        queue = events.subscribe()
+
+        async def stream():
+            try:
+                yield b"ready\n"
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=25)
+                        yield (item + "\n").encode()
+                    except TimeoutError:
+                        yield b"ping\n"
+            finally:
+                events.unsubscribe(queue)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/plain; charset=utf-8",
+            headers={**PRIVATE_FRAME, "X-Accel-Buffering": "no"},
+        )
 
     @app.get(CAMERA_BATCH_PATH)
     async def job_batch(req: Request, after: int | None = Query(None, ge=0, le=MAX_FRAME_CURSOR),
@@ -343,6 +428,8 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                 job_id = incoming.job_id()
             except IPPError as exc:
                 raise HTTPException(400, str(exc)) from None
+            if incoming.code in (0x0002, 0x0004, 0x0005, 0x0006):
+                events.notify("print")
             client = req.app.state.http
             # Old Mac jobs pinned to raw CUPS must stay there. New Mac jobs
             # share the authenticated job ledger on both gateway transports.
@@ -370,6 +457,7 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                     route, response = await (forward_document(req, transfer) if incoming.document else transfer)
                 status["route"] = route
                 if response.status_code == 401:
+                    credentials.invalidate()
                     status["loginRequired"] = True
                     return Response(response_error(incoming, 0x0403, "ICTHub authorization expired"), media_type="application/ipp")
                 if response.status_code != 200:

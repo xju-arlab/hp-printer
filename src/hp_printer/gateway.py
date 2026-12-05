@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -51,19 +52,26 @@ log = logging.getLogger("uvicorn.error.hp_printer.gateway")
 class JobOwners:
     def __init__(self, path: Path):
         self.path = path
-        with self.connect() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)")
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)")
+            self._db.commit()
 
-    def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+    def close(self):
+        with self._lock:
+            self._db.close()
 
     def record(self, job_id: int, owner: str):
-        with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO jobs (id, owner) VALUES (?, ?)", (job_id, owner))
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO jobs (id, owner) VALUES (?, ?)", (job_id, owner))
+            self._db.commit()
 
     def owns(self, job_id: int, owner: str) -> bool:
-        with self.connect() as db:
-            return db.execute("SELECT 1 FROM jobs WHERE id=? AND owner=?", (job_id, owner)).fetchone() is not None
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM jobs WHERE id=? AND owner=?", (job_id, owner)).fetchone() is not None
 
 
 def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=None) -> FastAPI:
@@ -94,6 +102,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     async def lifespan(app):
         app.state.http = httpx.AsyncClient(
             trust_env=False, transport=transport,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60),
             timeout=httpx.Timeout(180, connect=5), follow_redirects=False,
         )
         keys = asyncio.create_task(refresh_signing_keys()) if warm_signing_keys else None
@@ -107,6 +116,7 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 task.cancel()
             await asyncio.gather(*warming_tasks, return_exceptions=True)
             await app.state.http.aclose()
+            owners.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -255,7 +265,10 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 except IPPError:
                     inspect_header = len(data) < MAX_ATTRIBUTES
                     continue
-                if header.code != 0x0006 or header.values(b"last-document", 1) != [b"\x01"]:
+                if header.code == 0x0002 and header.document:
+                    warm_camera(req.app.state.http, time.monotonic())
+                    inspect_header = False
+                elif header.code != 0x0006 or header.values(b"last-document", 1) != [b"\x01"]:
                     inspect_header = False
                 elif header.document:
                     since = begin_upload(header.job_id())
@@ -277,23 +290,27 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             raise HTTPException(503, "Printer gateway busy; the request was not submitted")
         device = monitor_key(req.headers)
         async with concurrency:
-            with camera_access.document_upload(owner, device) as begin_upload:
-                try:
-                    data = await read_print(req, begin_upload)
-                except TimeoutError:
-                    raise HTTPException(408, "Upload timed out before submission") from None
-                received = time.perf_counter()
-                response = await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
-                operation = int.from_bytes(data[2:4], "big")
-                if operation in (0x0002, 0x0005, 0x0006):
-                    log.info(
-                        "Print submission op=0x%04x request_bytes=%d auth_ms=%.1f receive_ms=%.1f "
-                        "cups_ms=%.1f ipp_result=0x%04x",
-                        operation, len(data), (authenticated - started) * 1000,
-                        (received - authenticated) * 1000, (time.perf_counter() - received) * 1000,
-                        int.from_bytes(response.body[2:4], "big"),
-                    )
-                return response
+            printer_status.begin_upload()
+            try:
+                with camera_access.document_upload(owner, device) as begin_upload:
+                    try:
+                        data = await read_print(req, begin_upload)
+                    except TimeoutError:
+                        raise HTTPException(408, "Upload timed out before submission") from None
+                    received = time.perf_counter()
+                    response = await submit_ipp(req.app.state.http, data, owner, device, claims.get("exp"))
+                    operation = int.from_bytes(data[2:4], "big")
+                    if operation in (0x0002, 0x0005, 0x0006):
+                        log.info(
+                            "Print submission op=0x%04x request_bytes=%d auth_ms=%.1f receive_ms=%.1f "
+                            "cups_ms=%.1f ipp_result=0x%04x",
+                            operation, len(data), (authenticated - started) * 1000,
+                            (received - authenticated) * 1000, (time.perf_counter() - received) * 1000,
+                            int.from_bytes(response.body[2:4], "big"),
+                        )
+                    return response
+            finally:
+                printer_status.end_upload()
 
     async def submit_ipp(client, data, owner, device, expires):
         try:
@@ -347,6 +364,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 if config.job_camera:
                     camera_access.created(new_id, owner, device, incoming.code == 0x0002)
                     camera_access.authorize_device(owner, device, expires)
+                    if device:
+                        warm_camera(client, time.monotonic())
                 log.info("accepted job=%s owner=%s", new_id, owner)
         if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
                 and incoming.values(b"last-document", 1) == [b"\x01"]):

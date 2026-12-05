@@ -168,3 +168,35 @@ def test_disconnected_cups_client_aborts_unfinished_document():
         assert aborted.is_set()
 
     asyncio.run(scenario())
+
+
+def test_credentials_cache_avoids_repeated_keychain_reads(monkeypatch):
+    import time
+
+    import jwt
+
+    reads = 0
+    token = jwt.encode({"exp": time.time() + 3600}, "test-signing-secret-at-least-32-bytes", algorithm="HS256")
+
+    def fake_load():
+        nonlocal reads
+        reads += 1
+        return {"access_token": token}
+
+    monkeypatch.setattr("hp_printer.agent.load_tokens", fake_load)
+
+    async def scenario():
+        creds = Credentials()
+        assert await creds.access_token() == token
+        assert await creds.access_token() == token
+        assert reads == 1
+        creds.invalidate()
+        assert await creds.access_token() == token
+        assert reads == 2
+
+    asyncio.run(scenario())
+
+
+def test_print_events_requires_monitor_key(tmp_path):
+    with mac_agent_client(tmp_path) as client:
+        assert client.get("/v1/print-events").status_code == 403

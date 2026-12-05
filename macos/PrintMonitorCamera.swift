@@ -24,6 +24,8 @@ final class MonitorCamera: ObservableObject {
     private var displayedStamp: UInt64 = 0
     private var receivedStamp: UInt64 = 0
     private var lastSuccess = Date.distantPast
+    private var cachedKey: String?
+    private var usingPublicRoute = false
 
     func start(onFirstFrame: @escaping () -> Void) {
         guard task == nil else { return }
@@ -33,9 +35,9 @@ final class MonitorCamera: ObservableObject {
         task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { requests in
                 requests.addTask { [weak self] in await self?.playFrames() }
-                for lane in 0..<3 {
+                for lane in 0..<2 {
                     requests.addTask { [weak self] in
-                        if lane > 0 { try? await Task.sleep(nanoseconds: UInt64(lane) * 250_000_000) }
+                        if lane > 0 { try? await Task.sleep(nanoseconds: 120_000_000) }
                         await self?.pollFrames(renewal: lane == 0)
                     }
                 }
@@ -57,7 +59,7 @@ final class MonitorCamera: ObservableObject {
 
     private func playFrames() async {
         let clock = ContinuousClock()
-        let interval: Duration = .nanoseconds(41_666_667)
+        let interval: Duration = .nanoseconds(38_000_000)
         var nextFrame = clock.now
         var bufferedSince: ContinuousClock.Instant?
         var playing = false
@@ -68,7 +70,9 @@ final class MonitorCamera: ObservableObject {
                 playing = false
             } else if !playing {
                 if bufferedSince == nil { bufferedSince = now }
-                if pending.count >= 32 || bufferedSince.map({ $0.duration(to: now) >= .milliseconds(1700) }) == true {
+                let minFrames = usingPublicRoute ? 8 : 2
+                let maxWait: Duration = usingPublicRoute ? .milliseconds(450) : .milliseconds(120)
+                if pending.count >= minFrames || bufferedSince.map({ $0.duration(to: now) >= maxWait }) == true {
                     playing = true
                     nextFrame = now
                 }
@@ -79,10 +83,10 @@ final class MonitorCamera: ObservableObject {
                     frame = picture
                     displayedStamp = next.stamp
                 }
-                let cadence = pending.count > 40 ? .milliseconds(40) : interval
+                let cadence = pending.count > 24 ? .milliseconds(30) : interval
                 nextFrame = max(nextFrame.advanced(by: cadence), now.advanced(by: .milliseconds(12)))
             } else {
-                nextFrame = now.advanced(by: .milliseconds(20))
+                nextFrame = now.advanced(by: .milliseconds(16))
             }
             try? await clock.sleep(until: nextFrame)
         }
@@ -93,10 +97,23 @@ final class MonitorCamera: ObservableObject {
             let started = ProcessInfo.processInfo.systemUptime
             let received = await receiveFrames(renewal: renewal)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let wait = frame == nil && renewal ? max(0.02, 0.14 - elapsed) :
-                received ? max(0.03, 0.75 - elapsed) : 0.8
+            let steady = usingPublicRoute ? 0.50 : 0.24
+            let wait = frame == nil && renewal ? max(0.02, 0.06 - elapsed) :
+                received ? max(0.02, steady - elapsed) : (frame == nil ? 0.12 : 0.45)
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
+    }
+
+    private func monitorKey(reload: Bool = false) -> String? {
+        if !reload, let cachedKey, cachedKey.count == 43 { return cachedKey }
+        let loaded = try? String(contentsOf: keyFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let loaded, loaded.count == 43 {
+            cachedKey = loaded
+            return loaded
+        }
+        cachedKey = nil
+        return nil
     }
 
     private func load(_ url: URL, key: String) async -> (Data, HTTPURLResponse)? {
@@ -108,8 +125,7 @@ final class MonitorCamera: ObservableObject {
     }
 
     private func receiveFrames(renewal: Bool) async -> Bool {
-        let key = try? String(contentsOf: keyFile, encoding: .utf8)
-        guard let key, key.count == 43 else {
+        guard let key = monitorKey() else {
             status = "打印后台待升级"
             return false
         }
@@ -117,11 +133,18 @@ final class MonitorCamera: ObservableObject {
         target.queryItems = [URLQueryItem(name: "after", value: String(receivedStamp)),
                              URLQueryItem(name: "limit", value: "48")]
         var batch = await load(target.url!, key: key)
+        if batch?.1.statusCode == 403, let refreshed = monitorKey(reload: true), refreshed != key {
+            batch = await load(target.url!, key: refreshed)
+        }
+        let activeKey = cachedKey ?? key
         if batch?.1.value(forHTTPHeaderField: "X-ICTHub-Camera-Route") == "public",
            !Task.isCancelled {
+            usingPublicRoute = true
             var publicTarget = URLComponents(url: Self.publicBatchURL, resolvingAgainstBaseURL: false)!
             publicTarget.queryItems = target.queryItems
-            batch = await load(publicTarget.url!, key: key)
+            batch = await load(publicTarget.url!, key: activeKey)
+        } else if batch != nil {
+            usingPublicRoute = false
         }
         let code = batch?.1.statusCode
         guard !Task.isCancelled else { return false }
@@ -130,7 +153,7 @@ final class MonitorCamera: ObservableObject {
             return enqueue(Self.decode(bytes))
         }
         if code == 204 { return true }
-        if renewal && (code == 401 || code == 404), let (bytes, response) = await load(Self.bridgeURL, key: key),
+        if renewal && (code == 401 || code == 404), let (bytes, response) = await load(Self.bridgeURL, key: activeKey),
            response.statusCode == 200, response.value(forHTTPHeaderField: "Content-Type") == "image/jpeg",
            !Task.isCancelled {
             let stamp = response.value(forHTTPHeaderField: "X-ICTHub-Captured-At").flatMap(UInt64.init)
@@ -167,17 +190,22 @@ final class MonitorCamera: ObservableObject {
 
     private static func decode(_ data: Data) -> [Frame] {
         guard data.count <= 512 * 1024 else { return [] }
-        let bytes = [UInt8](data)
-        var offset = 0
-        var result: [Frame] = []
-        while bytes.count - offset >= 12 && result.count < 48 {
-            let stamp = bytes[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-            let length = bytes[(offset + 8)..<(offset + 12)].reduce(0) { ($0 << 8) | Int($1) }
-            offset += 12
-            guard length >= 4, length <= 256 * 1024, length <= bytes.count - offset else { return [] }
-            result.append(Frame(stamp: stamp, bytes: Data(bytes[offset..<(offset + length)])))
-            offset += length
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+            let count = raw.count
+            var offset = 0
+            var result: [Frame] = []
+            while count - offset >= 12 && result.count < 48 {
+                var stamp: UInt64 = 0
+                for i in 0..<8 { stamp = (stamp << 8) | UInt64(base[offset + i]) }
+                var length = 0
+                for i in 8..<12 { length = (length << 8) | Int(base[offset + i]) }
+                offset += 12
+                guard length >= 4, length <= 256 * 1024, length <= count - offset else { return [] }
+                result.append(Frame(stamp: stamp, bytes: Data(bytes: base + offset, count: length)))
+                offset += length
+            }
+            return offset == count ? result : []
         }
-        return offset == bytes.count ? result : []
     }
 }

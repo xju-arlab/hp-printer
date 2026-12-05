@@ -80,8 +80,18 @@ class Keychain:
             raise KeychainError(f"无法访问 macOS 钥匙串（{status}），请解锁登录钥匙串并重试。")
 
 
+_KEYCHAIN: Keychain | None = None
+
+
+def _keychain() -> Keychain:
+    global _KEYCHAIN
+    if _KEYCHAIN is None:
+        _KEYCHAIN = Keychain()
+    return _KEYCHAIN
+
+
 def read() -> bytes:
-    keychain = Keychain()
+    keychain = _keychain()
     result = ctypes.c_void_p()
     with keychain.dictionary(query=True) as query:
         keychain.check(keychain.security.SecItemCopyMatching(query, ctypes.byref(result)))
@@ -95,7 +105,7 @@ def read() -> bytes:
 
 
 def disallow_interaction():
-    security = Keychain().security
+    security = _keychain().security
     configure = security.SecKeychainSetUserInteractionAllowed
     configure.argtypes = [ctypes.c_bool]
     configure.restype = ctypes.c_int32
@@ -103,7 +113,7 @@ def disallow_interaction():
 
 
 def write(data: bytes):
-    keychain = Keychain()
+    keychain = _keychain()
     with keychain.dictionary(data=data) as item:
         status = keychain.security.SecItemAdd(item, None)
     if status == DUPLICATE:
@@ -113,7 +123,7 @@ def write(data: bytes):
 
 
 def delete():
-    keychain = Keychain()
+    keychain = _keychain()
     with keychain.dictionary() as query:
         status = keychain.security.SecItemDelete(query)
     if status != NOT_FOUND:

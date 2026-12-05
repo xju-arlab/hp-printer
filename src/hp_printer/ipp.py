@@ -37,7 +37,7 @@ class Message:
     groups: list[Group]
     document: bytes = b""
 
-    def encode(self) -> bytes:
+    def encode_header(self) -> bytes:
         out = bytearray(self.version + struct.pack("!HI", self.code, self.request_id))
         for group in self.groups:
             out.append(group.tag)
@@ -48,8 +48,11 @@ class Message:
                 out.extend(struct.pack("!H", len(attr.value)))
                 out.extend(attr.value)
         out.append(3)
-        out.extend(self.document)
         return bytes(out)
+
+    def encode(self) -> bytes:
+        header = self.encode_header()
+        return header + self.document if self.document else header
 
     def values(self, name: bytes, group_tag: int | None = None) -> list[bytes]:
         values = []

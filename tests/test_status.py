@@ -46,4 +46,13 @@ def test_active_print_defers_device_telemetry_until_cups_is_idle():
             await status.get(client)
             assert ports == [631, 60000, 631, 631, 60000]
 
+            status.checked_at = float("-inf")
+            status.begin_upload()
+            try:
+                uploading = await status.get(client)
+                assert uploading["device"]["deferred"] is True
+                assert ports == [631, 60000, 631, 631, 60000, 631]
+            finally:
+                status.end_upload()
+
     asyncio.run(scenario())

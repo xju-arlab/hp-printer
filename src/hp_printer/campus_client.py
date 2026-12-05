@@ -35,6 +35,7 @@ class CampusRelay:
         self.profile_path = directory / "campus-device.json"
         self.process = None
         self.http = None
+        self.ready = asyncio.Event()
 
     def _key(self):
         try:
@@ -73,8 +74,10 @@ class CampusRelay:
             raise ValueError("Campus relay did not open a local socket")
         self.http = httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{port}", verify=lan_tls(), trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60),
             timeout=httpx.Timeout(180, connect=3),
         )
+        self.ready.set()
 
     async def run(self, client, get_token):
         if self.executable is None or not self.executable.is_file():
@@ -94,6 +97,7 @@ class CampusRelay:
             await self.close()
 
     async def close(self):
+        self.ready.clear()
         if self.http is not None:
             http, self.http = self.http, None
             await http.aclose()

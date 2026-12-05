@@ -68,10 +68,13 @@ class OnDemandCapture:
                         self.frame_ready.set()
             except (httpx.HTTPError, ValueError, TimeoutError):
                 pass  # The device may still be completing its first exposure.
-            await asyncio.sleep(0.10)
+            await asyncio.sleep(0.02)
 
     async def frames_after(self, client, after, *, limit=MAX_BATCH_FRAMES, since=0):
         await self.wake(client)
+        if limit == 1 and after is None:
+            # Fast pre-warm call from gateway; capture & stream reader are now running.
+            return []
 
         def fresh():
             cutoff = max(since, time.monotonic() - (3.2 if limit > MAX_BATCH_FRAMES else 1.1))
@@ -80,10 +83,12 @@ class OnDemandCapture:
 
         frames = fresh()
         if not frames:
-            # On a fast link, wait briefly for the next capture instead of spinning.
+            # On cold start (after is 0/None), wait slightly longer for the first exposure
+            # instead of bouncing a 503 back through the tunnel.
+            wait_seconds = 0.60 if not after else 0.25
             self.frame_ready.clear()
             with suppress(TimeoutError):
-                await asyncio.wait_for(self.frame_ready.wait(), timeout=0.25)
+                await asyncio.wait_for(self.frame_ready.wait(), timeout=wait_seconds)
             frames = fresh()
         if after is None:
             return frames[-6:]
@@ -346,7 +351,12 @@ def create_camera_app(state_dir: Path, *, transport=None, capture=None):
         if not capture:
             return Response(status_code=404, headers=PRIVATE)
         try:
-            await capture.wake()
+            await capture.wake(req.app.state.http)
+            if capture.frames:
+                received, captured_at, frame = capture.frames[-1]
+                if time.monotonic() - received <= 0.6 and len(frame) <= MAX_FRAME_BYTES:
+                    return Response(frame, media_type="image/jpeg",
+                                    headers={**PRIVATE, FRAME_TIME_HEADER: str(captured_at)})
             async with asyncio.timeout(2):
                 frame, captured_at = await get_camera_frame(req.app.state.http)
             if len(frame) <= MAX_FRAME_BYTES:

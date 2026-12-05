@@ -185,7 +185,9 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private var revealTask: Task<Void, Never>?
     private var advanceTask: Task<Void, Never>?
     private var pollTimer: Timer?
+    private var eventTask: Task<Void, Never>?
     private var readingJobs = false
+    private var pollQueued = false
     private var checkedPause: MonitorJob.Queue.Pause?
     private var clearedFailedUploads: Set<MonitorJob.Key> = []
     private var telemetryTask: Task<Void, Never>?
@@ -201,21 +203,65 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     func applicationDidFinishLaunching(_ notification: Notification) {
         refreshTelemetry()
         poll()
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+        startEventStream()
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
+    private func startEventStream() {
+        eventTask?.cancel()
+        eventTask = Task { [weak self] in
+            let keyFile = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/ICTHubPrinter/monitor.key")
+            let url = URL(string: "http://127.0.0.1:18765/v1/print-events")!
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 0
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            while !Task.isCancelled {
+                guard let key = try? String(contentsOf: keyFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                      key.count == 43 else {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
+                do {
+                    let (bytes, response) = try await session.bytes(for: request)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        continue
+                    }
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if line == "print" {
+                            await MainActor.run { self?.poll() }
+                        }
+                    }
+                } catch {
+                    // Agent may be restarting; reconnect shortly while timer keeps polling.
+                }
+                try? await Task.sleep(for: .seconds(1.5))
+            }
+        }
+    }
+
     private func poll() {
         applyAppearance()
         if !jobs.isEmpty { refreshTelemetry() }
-        guard !readingJobs else { return }
+        guard !readingJobs else {
+            pollQueued = true
+            return
+        }
         readingJobs = true
+        pollQueued = false
         let checked = checkedPause
         Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
+            let result = await Task.detached(priority: .userInitiated) {
                 let queue = MonitorJob.readQueue()
                 let failed = queue.flatMap { $0.pause != checked ? MonitorJob.failedUpload(in: $0) : nil }
                 return (queue, failed)
@@ -223,10 +269,15 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             guard let self else { return }
             self.readingJobs = false
             let (queue, failed) = result
-            guard let current = queue else { return }
-            self.checkedPause = current.pause
-            self.updateJobs(current.jobs, paused: current.paused)
-            if let failed { self.restoreQueue(skipping: failed, confirmedUploadFailure: true) }
+            if let current = queue {
+                self.checkedPause = current.pause
+                self.updateJobs(current.jobs, paused: current.paused)
+                if let failed { self.restoreQueue(skipping: failed, confirmedUploadFailure: true) }
+            }
+            if self.pollQueued {
+                self.pollQueued = false
+                self.poll()
+            }
         }
     }
 
@@ -297,14 +348,9 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func waitForCamera(for id: MonitorJob.Key) {
         startCamera()
-        guard panel?.isVisible != true else { return }
-        refreshTelemetry()
-        preparePanel()
-        revealTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(7))
-            guard !Task.isCancelled else { return }
-            self?.reveal(id)
-        }
+        // Show the floating monitor immediately on Cmd+P rather than hiding for up to 7 seconds;
+        // the panel expands seamlessly as soon as the first camera frame arrives.
+        reveal(id)
     }
 
     private func reveal(_ id: MonitorJob.Key) {

@@ -73,6 +73,13 @@ class PrinterStatus:
         self.checked_at = 0.0
         self.cached = None
         self.previous = {}
+        self._active_uploads = 0
+
+    def begin_upload(self):
+        self._active_uploads += 1
+
+    def end_upload(self):
+        self._active_uploads = max(0, self._active_uploads - 1)
 
     def last_reading(self, name):
         return self.previous.get(name, {
@@ -109,7 +116,10 @@ class PrinterStatus:
             if self.cached is not None and time.monotonic() - self.checked_at < 15:
                 return self.cached
             queue = await self.read_source(client, "queue", self.cups_url)
-            printing = queue["reachable"] and queue["state"] == "processing"
+            printing = (
+                self._active_uploads > 0
+                or (queue["reachable"] and (queue["state"] == "processing" or (queue.get("queuedJobCount") or 0) > 0))
+            )
             if printing:
                 # The DeskJet uses one IPP-over-USB interface. Give CUPS exclusive
                 # use while it sends pages or waits for the device's terminal state.
