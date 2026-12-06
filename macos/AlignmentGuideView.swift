@@ -638,79 +638,68 @@ struct AlignmentGuideView: View {
         }
     }
 
-    /// Authentic HP DeskJet Ultra 4926 LEFT-SIDE vertical control column (from Photo #2 & #3):
-    /// Top-to-bottom along the slanted left grey deck:
-    /// Power LED (white) -> Mini Sage LCD -> Red X / Resume / Wi-Fi (blue LED) -> CMY Color Copy -> Black Copy
+    /// Minimalist HP DeskJet Ultra 4926 LEFT-SIDE vertical control strip:
+    /// Distilled into 4 cleanly spaced iconic landmarks (zero crowding):
+    /// Power LED -> Mini LCD (+ blue Wi-Fi indicator) -> CMY Color Copy -> Black Copy
     private func drawLeftControlColumn(ctx: GraphicsContext, cx: Double, cy: Double, pose: AlignmentPose) {
-        // Slanted recessed vertical pill bezel along left edge of cool-grey deck
+        // Sleek slanted recessed pill bezel along left edge of cool-grey deck
         var panel = Path()
-        panel.move(to: CGPoint(x: cx - 79, y: cy - 15.5))
-        panel.addLine(to: CGPoint(x: cx - 64, y: cy - 15.5))
-        panel.addLine(to: CGPoint(x: cx - 69.5, y: cy + 6.0))
-        panel.addLine(to: CGPoint(x: cx - 85.5, y: cy + 6.0))
+        panel.move(to: CGPoint(x: cx - 80.5, y: cy - 16.0))
+        panel.addLine(to: CGPoint(x: cx - 64.5, y: cy - 16.0))
+        panel.addLine(to: CGPoint(x: cx - 70.0, y: cy + 7.0))
+        panel.addLine(to: CGPoint(x: cx - 86.5, y: cy + 7.0))
         panel.closeSubpath()
-        ctx.fill(panel, with: .color(Color(red: 0.68, green: 0.70, blue: 0.73)))
-        ctx.stroke(panel, with: .color(Color.black.opacity(0.26)), lineWidth: 0.65)
+        ctx.fill(panel, with: .color(Color(red: 0.70, green: 0.72, blue: 0.75)))
+        ctx.stroke(panel, with: .color(Color.black.opacity(0.20)), lineWidth: 0.6)
 
-        // Helper mapping normalized t (0 = rear/top .. 1 = front/bottom) along left slanted axis
+        // Normalized position u (0 = rear/top .. 1 = front/bottom) along left slanted axis
         func colPt(_ u: Double) -> CGPoint {
-            CGPoint(x: (cx - 71.5) - u * 6.0, y: (cy - 14.0) + u * 18.2)
+            CGPoint(x: (cx - 72.5) - u * 5.8, y: (cy - 14.0) + u * 18.8)
         }
 
-        // 1. Power button (top/rear) — soft glowing white ring
-        let pwr = colPt(0.04)
-        ctx.fill(Path(ellipseIn: CGRect(x: pwr.x - 2.3, y: pwr.y - 1.5, width: 4.6, height: 3.0)), with: .color(.white.opacity(0.95)))
+        // 1. Power indicator (top/rear) — clean glowing white capsule dot
+        let pwr = colPt(0.06)
+        ctx.fill(Path(ellipseIn: CGRect(x: pwr.x - 1.7, y: pwr.y - 1.1, width: 3.4, height: 2.2)), with: .color(.white.opacity(0.95)))
 
-        // 2. Mini rectangular monochrome LCD display
-        let lcdCenter = colPt(0.23)
+        // 2. Mini recessed monochrome LCD window + crisp blue Wi-Fi status pinpoint beside it
+        let lcdCenter = colPt(0.30)
         var lcd = Path()
-        lcd.move(to: CGPoint(x: lcdCenter.x - 4.2, y: lcdCenter.y - 2.4))
-        lcd.addLine(to: CGPoint(x: lcdCenter.x + 4.4, y: lcdCenter.y - 2.4))
-        lcd.addLine(to: CGPoint(x: lcdCenter.x + 3.4, y: lcdCenter.y + 2.6))
-        lcd.addLine(to: CGPoint(x: lcdCenter.x - 5.2, y: lcdCenter.y + 2.6))
+        lcd.move(to: CGPoint(x: lcdCenter.x - 3.6, y: lcdCenter.y - 1.9))
+        lcd.addLine(to: CGPoint(x: lcdCenter.x + 3.8, y: lcdCenter.y - 1.9))
+        lcd.addLine(to: CGPoint(x: lcdCenter.x + 3.0, y: lcdCenter.y + 2.1))
+        lcd.addLine(to: CGPoint(x: lcdCenter.x - 4.4, y: lcdCenter.y + 2.1))
         lcd.closeSubpath()
-        ctx.fill(lcd, with: .color(pose.alignedGlow > 0.3 ? Color(red: 0.16, green: 0.38, blue: 0.30) : Color(red: 0.33, green: 0.36, blue: 0.35)))
-        ctx.stroke(lcd, with: .color(Color.black.opacity(0.35)), lineWidth: 0.5)
+        ctx.fill(lcd, with: .color(pose.alignedGlow > 0.3 ? Color(red: 0.16, green: 0.42, blue: 0.32) : Color(red: 0.34, green: 0.38, blue: 0.37)))
+        ctx.fill(Path(ellipseIn: CGRect(x: lcdCenter.x - 6.4, y: lcdCenter.y - 0.6, width: 1.7, height: 1.7)), with: .color(Color(red: 0.18, green: 0.60, blue: 1.0)))
 
-        // 3. Cancel (red ×) + Resume + Wi-Fi (blue LED) compact middle buttons
-        let xPt = colPt(0.45)
-        ctx.fill(Path(ellipseIn: CGRect(x: xPt.x - 2.3, y: xPt.y - 1.5, width: 4.6, height: 3.0)), with: .color(Color(red: 0.61, green: 0.63, blue: 0.66)))
-        ctx.stroke(Path(ellipseIn: CGRect(x: xPt.x - 1.0, y: xPt.y - 0.7, width: 2.0, height: 1.4)), with: .color(coralMark), lineWidth: 0.9)
-
-        let wifiPt = colPt(0.60)
-        ctx.fill(Path(ellipseIn: CGRect(x: wifiPt.x - 2.3, y: wifiPt.y - 1.5, width: 4.6, height: 3.0)), with: .color(Color(red: 0.61, green: 0.63, blue: 0.66)))
-        // Crisp glowing blue Wi-Fi status dot right beside Wi-Fi button (exact Photo #3 detail!)
-        ctx.fill(Path(ellipseIn: CGRect(x: wifiPt.x - 5.2, y: wifiPt.y - 0.9, width: 2.0, height: 2.0)), with: .color(Color(red: 0.15, green: 0.58, blue: 1.0)))
-
-        // 4. COLOR COPY BUTTON (CMY tri-color ring! Second from bottom-front)
-        let colorCopyCenter = colPt(0.77)
-        let cPressY = pose.beat == 2 ? pose.copyPress * 1.4 : 0.0
+        // 3. COLOR COPY BUTTON (clean CMY tri-color halo ring, generous vertical clearance!)
+        let colorCopyCenter = colPt(0.62)
+        let cPressY = pose.beat == 2 ? pose.copyPress * 1.3 : 0.0
         let cPt = CGPoint(x: colorCopyCenter.x, y: colorCopyCenter.y + cPressY)
 
         if pose.copyRipple > 0.01 && pose.copyRipple < 0.98 {
-            let r = 5.5 + pose.copyRipple * 18.0
+            let r = 5.0 + pose.copyRipple * 17.5
             let rr = CGRect(x: cPt.x - r, y: cPt.y - r * 0.72, width: r * 2, height: r * 1.44)
-            ctx.stroke(Path(ellipseIn: rr), with: .color(hpBlue.opacity((1.0 - pose.copyRipple) * 0.78)), lineWidth: 1.5)
+            ctx.stroke(Path(ellipseIn: rr), with: .color(hpBlue.opacity((1.0 - pose.copyRipple) * 0.78)), lineWidth: 1.4)
         }
 
-        let cRect = CGRect(x: cPt.x - 4.4, y: cPt.y - 2.7, width: 8.8, height: 5.4)
-        ctx.fill(Path(ellipseIn: cRect), with: .color(pose.beat == 2 && pose.alignedGlow > 0.3 ? emerald : Color(red: 0.80, green: 0.82, blue: 0.85)))
-        // Authentic Cyan / Magenta / Yellow tri-color ring arcs around Color Copy button!
+        let cRect = CGRect(x: cPt.x - 3.4, y: cPt.y - 2.1, width: 6.8, height: 4.2)
+        ctx.fill(Path(ellipseIn: cRect), with: .color(pose.beat == 2 && pose.alignedGlow > 0.3 ? emerald : Color(red: 0.86, green: 0.88, blue: 0.90)))
         var cyanArc = Path()
-        cyanArc.addArc(center: cPt, radius: 3.6, startAngle: .degrees(140), endAngle: .degrees(260), clockwise: false)
+        cyanArc.addArc(center: cPt, radius: 2.8, startAngle: .degrees(140), endAngle: .degrees(260), clockwise: false)
         var magArc = Path()
-        magArc.addArc(center: cPt, radius: 3.6, startAngle: .degrees(260), endAngle: .degrees(20), clockwise: false)
+        magArc.addArc(center: cPt, radius: 2.8, startAngle: .degrees(260), endAngle: .degrees(20), clockwise: false)
         var yelArc = Path()
-        yelArc.addArc(center: cPt, radius: 3.6, startAngle: .degrees(20), endAngle: .degrees(140), clockwise: false)
-        ctx.stroke(cyanArc, with: .color(hpBlue), lineWidth: 1.25)
-        ctx.stroke(magArc, with: .color(magenta), lineWidth: 1.25)
-        ctx.stroke(yelArc, with: .color(copyYellow), lineWidth: 1.25)
+        yelArc.addArc(center: cPt, radius: 2.8, startAngle: .degrees(20), endAngle: .degrees(140), clockwise: false)
+        ctx.stroke(cyanArc, with: .color(hpBlue), lineWidth: 1.15)
+        ctx.stroke(magArc, with: .color(magenta), lineWidth: 1.15)
+        ctx.stroke(yelArc, with: .color(copyYellow), lineWidth: 1.15)
 
-        // 5. BLACK COPY BUTTON (very bottom-front, bold charcoal ring!)
-        let blkPt = colPt(0.95)
-        let bRect = CGRect(x: blkPt.x - 4.2, y: blkPt.y - 2.5, width: 8.4, height: 5.0)
-        ctx.fill(Path(ellipseIn: bRect), with: .color(Color(red: 0.76, green: 0.78, blue: 0.81)))
-        ctx.stroke(Path(ellipseIn: bRect), with: .color(Color(red: 0.20, green: 0.22, blue: 0.26)), lineWidth: 1.3)
+        // 4. BLACK COPY BUTTON (front-bottom, clean charcoal ring, crisp gap below Color Copy)
+        let blkPt = colPt(0.92)
+        let bRect = CGRect(x: blkPt.x - 3.2, y: blkPt.y - 1.9, width: 6.4, height: 3.8)
+        ctx.fill(Path(ellipseIn: bRect), with: .color(Color(red: 0.83, green: 0.85, blue: 0.88)))
+        ctx.stroke(Path(ellipseIn: bRect), with: .color(Color(red: 0.24, green: 0.26, blue: 0.30)), lineWidth: 1.15)
     }
 
     private func drawScannerLid(ctx: GraphicsContext, cx: Double, cy: Double, lidOpen: Double) {
@@ -813,8 +802,8 @@ struct AlignmentGuideView: View {
     }
 
     private func drawCopyTouchCue(ctx: GraphicsContext, cx: Double, cy: Double, pose: AlignmentPose) {
-        // Targets the LEFT-SIDE Copy button (colPt(0.77))
-        let target = CGPoint(x: (cx - 71.5) - 0.77 * 6.0, y: (cy - 14.0) + 0.77 * 18.2 + pose.copyPress * 1.4)
+        // Targets the LEFT-SIDE Copy button (colPt(0.62))
+        let target = CGPoint(x: (cx - 72.5) - 0.62 * 5.8, y: (cy - 14.0) + 0.62 * 18.8 + pose.copyPress * 1.3)
         let entry = easeOutCubic(clamp((pose.cycleTime - 6.08) / 0.24, 0, 1))
         let exit = clamp((7.05 - pose.cycleTime) / 0.22, 0, 1)
         let alpha = min(entry, exit)

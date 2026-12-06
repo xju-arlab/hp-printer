@@ -517,59 +517,51 @@ internal sealed class AlignmentGuideStage : FrameworkElement
     private static void DrawLeftControlColumn(DrawingContext dc, double cx, double cy, AlignmentPose pose, Color emerald)
     {
         var panel = MakePolygon(
-            new Point(cx - 79, cy - 15.5),
-            new Point(cx - 64, cy - 15.5),
-            new Point(cx - 69.5, cy + 6.0),
-            new Point(cx - 85.5, cy + 6.0));
-        dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(173, 178, 186)),
-            new Pen(new SolidColorBrush(Color.FromArgb(66, 0, 0, 0)), 0.65), panel);
+            new Point(cx - 80.5, cy - 16.0),
+            new Point(cx - 64.5, cy - 16.0),
+            new Point(cx - 70.0, cy + 7.0),
+            new Point(cx - 86.5, cy + 7.0));
+        dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(178, 183, 191)),
+            new Pen(new SolidColorBrush(Color.FromArgb(52, 0, 0, 0)), 0.6), panel);
 
-        Point ColPt(double u) => new((cx - 71.5) - u * 6.0, (cy - 14.0) + u * 18.2);
+        Point ColPt(double u) => new((cx - 72.5) - u * 5.8, (cy - 14.0) + u * 18.8);
 
-        // 1. Power button (top/rear)
-        var pwr = ColPt(0.04);
-        dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(242, 255, 255, 255)), null, pwr, 2.3, 1.5);
+        // 1. Power indicator (top/rear)
+        var pwr = ColPt(0.06);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(242, 255, 255, 255)), null, pwr, 1.7, 1.1);
 
-        // 2. Mini monochrome LCD window
-        var lcdC = ColPt(0.23);
+        // 2. Mini monochrome LCD window + crisp blue Wi-Fi pinpoint beside it
+        var lcdC = ColPt(0.30);
         var lcd = MakePolygon(
-            new Point(lcdC.X - 4.2, lcdC.Y - 2.4),
-            new Point(lcdC.X + 4.4, lcdC.Y - 2.4),
-            new Point(lcdC.X + 3.4, lcdC.Y + 2.6),
-            new Point(lcdC.X - 5.2, lcdC.Y + 2.6));
+            new Point(lcdC.X - 3.6, lcdC.Y - 1.9),
+            new Point(lcdC.X + 3.8, lcdC.Y - 1.9),
+            new Point(lcdC.X + 3.0, lcdC.Y + 2.1),
+            new Point(lcdC.X - 4.4, lcdC.Y + 2.1));
         dc.DrawGeometry(
-            new SolidColorBrush(pose.AlignedGlow > 0.3 ? Color.FromRgb(41, 97, 76) : Color.FromRgb(84, 92, 89)),
-            new Pen(new SolidColorBrush(Color.FromArgb(90, 0, 0, 0)), 0.5), lcd);
+            new SolidColorBrush(pose.AlignedGlow > 0.3 ? Color.FromRgb(41, 107, 82) : Color.FromRgb(87, 97, 94)),
+            null, lcd);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(46, 153, 255)), null, new Point(lcdC.X - 5.5, lcdC.Y + 0.2), 0.85, 0.85);
 
-        // 3. Cancel (red ×) & Wi-Fi (with blue LED)
-        var xPt = ColPt(0.45);
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(156, 161, 168)), null, xPt, 2.3, 1.5);
-        dc.DrawEllipse(null, new Pen(new SolidColorBrush(CoralMark), 0.9), xPt, 1.0, 0.7);
-
-        var wifiPt = ColPt(0.60);
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(156, 161, 168)), null, wifiPt, 2.3, 1.5);
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(38, 148, 255)), null, new Point(wifiPt.X - 4.2, wifiPt.Y), 1.0, 1.0);
-
-        // 4. Color Copy button (authentic CMY tri-color ring!)
-        var cBase = ColPt(0.77);
-        var cPt = new Point(cBase.X, cBase.Y + (pose.Beat == 2 ? pose.CopyPress * 1.4 : 0.0));
+        // 3. Color Copy button (clean CMY tri-color halo ring, generous clearance)
+        var cBase = ColPt(0.62);
+        var cPt = new Point(cBase.X, cBase.Y + (pose.Beat == 2 ? pose.CopyPress * 1.3 : 0.0));
         if (pose.CopyRipple > 0.01 && pose.CopyRipple < 0.98)
         {
-            var r = 5.5 + pose.CopyRipple * 18.0;
+            var r = 5.0 + pose.CopyRipple * 17.5;
             dc.DrawEllipse(null,
-                new Pen(new SolidColorBrush(Color.FromArgb((byte)(198 * (1.0 - pose.CopyRipple)), HpBlue.R, HpBlue.G, HpBlue.B)), 1.5),
+                new Pen(new SolidColorBrush(Color.FromArgb((byte)(198 * (1.0 - pose.CopyRipple)), HpBlue.R, HpBlue.G, HpBlue.B)), 1.4),
                 cPt, r, r * 0.72);
         }
-        dc.DrawEllipse(new SolidColorBrush(pose.Beat == 2 && pose.AlignedGlow > 0.3 ? emerald : Color.FromRgb(204, 209, 217)),
-            null, cPt, 4.4, 2.7);
-        DrawArc(dc, cPt, 3.6, 140, 260, HpBlue, 1.25);
-        DrawArc(dc, cPt, 3.6, 260, 380, MagentaColor, 1.25);
-        DrawArc(dc, cPt, 3.6, 20, 140, CopyYellow, 1.25);
+        dc.DrawEllipse(new SolidColorBrush(pose.Beat == 2 && pose.AlignedGlow > 0.3 ? emerald : Color.FromRgb(219, 224, 230)),
+            null, cPt, 3.4, 2.1);
+        DrawArc(dc, cPt, 2.8, 140, 260, HpBlue, 1.15);
+        DrawArc(dc, cPt, 2.8, 260, 380, MagentaColor, 1.15);
+        DrawArc(dc, cPt, 2.8, 20, 140, CopyYellow, 1.15);
 
-        // 5. Black Copy button (very front-left, bold charcoal ring)
-        var blkPt = ColPt(0.95);
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(194, 199, 207)),
-            new Pen(new SolidColorBrush(Color.FromRgb(51, 56, 66)), 1.3), blkPt, 4.2, 2.5);
+        // 4. Black Copy button (front-bottom, clean charcoal ring)
+        var blkPt = ColPt(0.92);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(212, 217, 224)),
+            new Pen(new SolidColorBrush(Color.FromRgb(61, 66, 76)), 1.15), blkPt, 3.2, 1.9);
     }
 
     private static void DrawArc(DrawingContext dc, Point center, double radius, double startDeg, double endDeg, Color color, double thickness)
@@ -701,7 +693,7 @@ internal sealed class AlignmentGuideStage : FrameworkElement
 
     private static void DrawCopyTouchCue(DrawingContext dc, double cx, double cy, AlignmentPose pose)
     {
-        var target = new Point((cx - 71.5) - 0.77 * 6.0, (cy - 14.0) + 0.77 * 18.2 + pose.CopyPress * 1.4);
+        var target = new Point((cx - 72.5) - 0.62 * 5.8, (cy - 14.0) + 0.62 * 18.8 + pose.CopyPress * 1.3);
         var entry = EaseOutCubic(Clamp((pose.CycleTime - 6.08) / 0.24, 0, 1));
         var exit = Clamp((7.05 - pose.CycleTime) / 0.22, 0, 1);
         var alpha = Math.Min(entry, exit);
