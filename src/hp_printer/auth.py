@@ -154,17 +154,38 @@ def browser_login(timeout: int = 600) -> dict:
     return tokens
 
 
+class RefreshRejectedError(AuthError):
+    """Raised when the identity provider explicitly rejects a refresh token (HTTP 400/401)."""
+
+
+_REFRESH_VERIFIER: TokenVerifier | None = None
+
+
 def refresh_tokens(tokens: dict) -> dict:
-    with httpx.Client(timeout=20) as client:
+    global _REFRESH_VERIFIER
+    with httpx.Client(timeout=15) as client:
         reply = client.post("https://auth.icthub.top/application/o/token/", data={
             "grant_type": "refresh_token", "client_id": CLIENT_ID,
             "refresh_token": tokens.get("refresh_token", ""),
         })
+    if reply.status_code in (400, 401, 403):
+        raise RefreshRejectedError("登录授权已失效，请重新运行安装包并选择登录。")
     if reply.status_code != 200:
-        raise AuthError("登录授权已失效，请重新运行安装包并选择登录。")
+        raise AuthError("登录刷新服务暂时不可用，请稍后重试。")
     fresh = reply.json()
-    TokenVerifier().verify(fresh.get("access_token", ""))
+    if not isinstance(fresh.get("access_token"), str) or not fresh["access_token"]:
+        raise AuthError("登录授权响应无效，请重试。")
     if "refresh_token" not in fresh:
         fresh["refresh_token"] = tokens["refresh_token"]
     fresh["obtained_at"] = time.time()
+    # Best-effort signature verification using a cached verifier; never discard a freshly
+    # rotated refresh token on a transient JWKS network hiccup (the gateway verifies every
+    # access_token signature independently on every request).
+    if _REFRESH_VERIFIER is None:
+        _REFRESH_VERIFIER = TokenVerifier()
+    try:
+        _REFRESH_VERIFIER.verify(fresh["access_token"])
+    except AuthError as exc:
+        if "检查网络" not in str(exc):
+            raise
     return fresh

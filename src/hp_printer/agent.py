@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from . import __version__
-from .auth import AuthError, refresh_tokens
+from .auth import AuthError, RefreshRejectedError, refresh_tokens
 from .camera_access import (
     CAMERA_BATCH_PATH,
     CAMERA_FRAME_PATH,
@@ -111,6 +111,7 @@ class Credentials:
         self.lock = asyncio.Lock()
         self._tokens: dict | None = None
         self._expiration: float = 0.0
+        self._rejected_refresh: str | None = None
 
     def invalidate(self):
         self._tokens = None
@@ -132,16 +133,34 @@ class Credentials:
                     # Re-read Keychain first in case the installer/user just re-authenticated.
                     fresh_stored = await asyncio.to_thread(load_tokens)
                     fresh_exp = jwt.decode(fresh_stored["access_token"], options={"verify_signature": False})["exp"]
-                    if fresh_exp > expiration:
+                    if fresh_exp > expiration or fresh_stored.get("refresh_token") != tokens.get("refresh_token"):
                         tokens, expiration = fresh_stored, fresh_exp
                     if expiration < now + 90:
-                        tokens = await asyncio.to_thread(refresh_tokens, tokens)
+                        current_refresh = tokens.get("refresh_token", "")
+                        if current_refresh and current_refresh == self._rejected_refresh:
+                            raise RefreshRejectedError("登录授权已失效，请重新运行安装包并选择登录。")
+                        try:
+                            tokens = await asyncio.to_thread(refresh_tokens, tokens)
+                        except RefreshRejectedError:
+                            self._rejected_refresh = current_refresh or None
+                            self.invalidate()
+                            raise
+                        self._rejected_refresh = None
                         await asyncio.to_thread(save_tokens, tokens)
                         expiration = jwt.decode(tokens["access_token"], options={"verify_signature": False})["exp"]
+                self._rejected_refresh = None
                 self._tokens = tokens
                 self._expiration = expiration
                 return tokens["access_token"]
-            except (OSError, KeyError, ValueError, jwt.PyJWTError, AuthError, httpx.HTTPError) as exc:
+            except RefreshRejectedError:
+                self.invalidate()
+                raise
+            except httpx.HTTPError as exc:
+                # Transient network blip during proactive refresh: keep still-valid token if possible.
+                if self._tokens is not None and self._expiration > now + 5:
+                    return self._tokens["access_token"]
+                raise AuthError("暂时无法连接 ICTHub 登录服务，请检查网络后重试。") from exc
+            except (OSError, KeyError, ValueError, jwt.PyJWTError, AuthError) as exc:
                 self.invalidate()
                 raise AuthError("请重新运行安装包登录算法与科研实验室账号。") from exc
 
@@ -241,15 +260,17 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
 
     async def keep_token_fresh():
         # Proactively refresh expiring OAuth tokens in the background so Cmd+P after idle/sleep
-        # never stalls for 3-5 seconds waiting on an auth.icthub.top token exchange.
+        # never stalls waiting on an auth.icthub.top token exchange.
         await asyncio.sleep(5)
         while True:
-            if not status["loginRequired"]:
-                try:
-                    await credentials.access_token()
-                except AuthError:
-                    pass
-            await asyncio.sleep(50)
+            try:
+                await credentials.access_token()
+                status["loginRequired"] = False
+            except RefreshRejectedError:
+                status["loginRequired"] = True
+            except AuthError:
+                pass
+            await asyncio.sleep(15 if status["loginRequired"] else 60)
 
     async def probe_lan(client):
         candidates = [asyncio.create_task(check_lan(client, 0.65))]

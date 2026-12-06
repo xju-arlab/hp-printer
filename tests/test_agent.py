@@ -200,3 +200,43 @@ def test_credentials_cache_avoids_repeated_keychain_reads(monkeypatch):
 def test_print_events_requires_monitor_key(tmp_path):
     with mac_agent_client(tmp_path) as client:
         assert client.get("/v1/print-events").status_code == 403
+
+
+def test_revoked_refresh_token_backs_off_and_recovers_after_relogin(monkeypatch):
+    import time
+
+    import jwt
+
+    from hp_printer.auth import RefreshRejectedError
+
+    secret = "test-signing-secret-at-least-32-bytes"
+    expired_jwt = jwt.encode({"exp": int(time.time()) - 60}, secret, algorithm="HS256")
+    valid_jwt = jwt.encode({"exp": int(time.time()) + 1800}, secret, algorithm="HS256")
+    stored = {"access_token": expired_jwt, "refresh_token": "revoked-rt-1"}
+    refresh_calls = 0
+
+    def fake_load():
+        return dict(stored)
+
+    def fake_refresh(tokens):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        raise RefreshRejectedError("revoked")
+
+    monkeypatch.setattr("hp_printer.agent.load_tokens", fake_load)
+    monkeypatch.setattr("hp_printer.agent.refresh_tokens", fake_refresh)
+
+    async def scenario():
+        creds = Credentials()
+        with pytest.raises(RefreshRejectedError):
+            await creds.access_token()
+        with pytest.raises(RefreshRejectedError):
+            await creds.access_token()
+        assert refresh_calls == 1
+
+        stored["access_token"] = valid_jwt
+        stored["refresh_token"] = "fresh-rt-2"
+        assert await creds.access_token() == valid_jwt
+        assert refresh_calls == 1
+
+    asyncio.run(scenario())
