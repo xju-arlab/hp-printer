@@ -12,16 +12,18 @@ internal sealed record MonitorJobItem(
     string Name,
     int State,
     DateTimeOffset SubmittedUtc,
-    DateTimeOffset? HandedOffAtUtc = null)
+    DateTimeOffset? HandedOffAtUtc = null,
+    bool PreRasterized = false,
+    bool IsRemote = false)
 {
     public bool Outstanding => State is 3 or 4 or 5 or 6;
     public bool InProgress => State is 3 or 5;
 
     public string Label => State switch
     {
-        3 => "排队中",
+        3 => PreRasterized ? "已预渲染 · 排队中" : "排队中",
         4 => "等待处理",
-        5 => HandedOffAtUtc is null ? "正在发送" : "正在打印",
+        5 => IsRemote || HandedOffAtUtc is not null ? "正在打印" : "正在发送",
         6 => "任务已暂停",
         7 => "已取消",
         8 => "打印失败",
@@ -63,6 +65,7 @@ internal sealed class PrintMonitorController : IDisposable
     private const string PrinterName = "算法实验室·惠普打印机";
     private const string StatusUrl = "http://127.0.0.1:18765/v1/status";
     private const string EventsUrl = "http://127.0.0.1:18765/v1/print-events";
+    private const string MyJobsUrl = "http://127.0.0.1:18765/v1/my-jobs";
     private const string MonitorHeader = "X-ICTHub-Print-Monitor";
 
     private readonly string keyFile = Path.Combine(
@@ -228,14 +231,22 @@ internal sealed class PrintMonitorController : IDisposable
         }
         readingQueue = true;
         pollQueued = false;
+        var preferRemote = triggeredByPrintEvent || trackedJobs.Count > 0 || (DateTimeOffset.UtcNow - lastPrintEventUtc).TotalSeconds <= 45;
 
-        _ = Task.Run(() => PrintSpooler.ReadQueue(PrinterName)).ContinueWith(t =>
+        _ = Task.Run(async () =>
+        {
+            var spooler = PrintSpooler.ReadQueue(PrinterName);
+            List<MonitorJobItem>? remote = null;
+            if (!spooler.Paused && (preferRemote || spooler.Jobs.Count > 0))
+                remote = await FetchRemoteJobsAsync(lifetimeCts.Token);
+            return (spooler, remote);
+        }).ContinueWith(t =>
         {
             dispatcher.BeginInvoke(() =>
             {
                 readingQueue = false;
                 if (t.IsCompletedSuccessfully)
-                    ApplySnapshot(t.Result, triggeredByPrintEvent);
+                    ApplySnapshot(t.Result.spooler, t.Result.remote, triggeredByPrintEvent);
                 if (pollQueued)
                 {
                     pollQueued = false;
@@ -245,13 +256,103 @@ internal sealed class PrintMonitorController : IDisposable
         }, TaskScheduler.Default);
     }
 
-    private void ApplySnapshot(SpoolerSnapshot snapshot, bool triggeredByPrintEvent)
+    private string? ReadMonitorKey()
+    {
+        try
+        {
+            if (File.Exists(keyFile))
+            {
+                var text = File.ReadAllText(keyFile).Trim();
+                if (text.Length == 43) return text;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    private async Task<List<MonitorJobItem>?> FetchRemoteJobsAsync(CancellationToken token)
+    {
+        var key = ReadMonitorKey();
+        if (key is null) return null;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, MyJobsUrl);
+            req.Headers.TryAddWithoutValidation(MonitorHeader, key);
+            using var resp = await statusClient.SendAsync(req, token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(token));
+            if (!doc.RootElement.TryGetProperty("jobs", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return null;
+            var list = new List<MonitorJobItem>();
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (!item.TryGetProperty("id", out var idEl) || !idEl.TryGetInt32(out var id) || id <= 0) continue;
+                var state = item.TryGetProperty("state", out var stEl) && stEl.TryGetInt32(out var st) ? st : 3;
+                var createdSec = item.TryGetProperty("created", out var crEl) && crEl.TryGetInt64(out var cr) ? cr : 0;
+                var submitted = createdSec > 0 ? DateTimeOffset.FromUnixTimeSeconds(createdSec) : DateTimeOffset.UtcNow;
+                var name = Str(item, "name");
+                var preRaster = Bool(item, "preRasterized");
+                list.Add(new MonitorJobItem(id, string.IsNullOrWhiteSpace(name) ? "未命名文档" : name, state, submitted,
+                    HandedOffAtUtc: submitted, PreRasterized: preRaster, IsRemote: true));
+            }
+            return list;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private async Task<string?> CancelRemoteJobAsync(int jobId, CancellationToken token)
+    {
+        var key = ReadMonitorKey();
+        if (key is null) return "暂时无法连接打印后台。";
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{MyJobsUrl}/{jobId}/cancel");
+            req.Headers.TryAddWithoutValidation(MonitorHeader, key);
+            using var resp = await statusClient.SendAsync(req, token);
+            if (resp.IsSuccessStatusCode) return null;
+            return resp.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict
+                ? "这项任务已结束。"
+                : "未能取消该任务，请稍后重试。";
+        }
+        catch (Exception)
+        {
+            return "暂时无法连接打印后台。";
+        }
+    }
+
+    private void ApplySnapshot(SpoolerSnapshot snapshot, List<MonitorJobItem>? remoteJobs, bool triggeredByPrintEvent)
     {
         var now = DateTimeOffset.UtcNow;
         var seenIds = new HashSet<int>();
         var physicalProcessing = telemetry?.Current == true && telemetry.State == "processing";
+        queuePaused = snapshot.Exists && snapshot.Paused;
 
-        if (snapshot.Exists)
+        if (!queuePaused && remoteJobs is not null)
+        {
+            foreach (var rj in remoteJobs)
+            {
+                if (dismissedJobIds.Contains(rj.JobId)) continue;
+                var isRelevant = trackedJobs.ContainsKey(rj.JobId)
+                    || rj.SubmittedUtc >= startedUtc.AddSeconds(-3)
+                    || rj.Outstanding;
+                if (!isRelevant) continue;
+                seenIds.Add(rj.JobId);
+
+                foreach (var localId in trackedJobs.Where(kv => !kv.Value.IsRemote).Select(kv => kv.Key).ToList())
+                {
+                    if (selectedJobId == localId) selectedJobId = rj.JobId;
+                    trackedJobs.Remove(localId);
+                    presentedJobIds.Remove(localId);
+                }
+
+                trackedJobs[rj.JobId] = rj;
+            }
+        }
+        else if (snapshot.Exists)
         {
             foreach (var sj in snapshot.Jobs)
             {
@@ -262,7 +363,6 @@ internal sealed class PrintMonitorController : IDisposable
                 if (!isRelevant) continue;
                 seenIds.Add(sj.JobId);
 
-                // Replace any temporary synthetic job once the real Windows spooler job appears.
                 foreach (var synId in trackedJobs.Keys.Where(id => id < 0).ToList())
                 {
                     if (selectedJobId == synId) selectedJobId = sj.JobId;
@@ -274,7 +374,7 @@ internal sealed class PrintMonitorController : IDisposable
             }
         }
 
-        // If /v1/print-events fired for a fast tiny job that spooled before EnumJobs saw it, show it immediately.
+        // If /v1/print-events fired for a fast tiny job before EnumJobs/my-jobs observed it, show it immediately.
         if (triggeredByPrintEvent && !trackedJobs.Values.Any(j => j.Outstanding))
         {
             var synId = syntheticJobCounter--;
@@ -282,10 +382,10 @@ internal sealed class PrintMonitorController : IDisposable
             seenIds.Add(synId);
         }
 
-        // Handle jobs that Windows Spooler finished uploading and removed from EnumJobs while the physical printer prints.
+        // Handle local spooler jobs that finished uploading while the physical printer is still printing.
         foreach (var existing in trackedJobs.Values.ToList())
         {
-            if (seenIds.Contains(existing.JobId) || !existing.Outstanding) continue;
+            if (existing.IsRemote || seenIds.Contains(existing.JobId) || !existing.Outstanding) continue;
             if (existing.State == 7) continue;
 
             var handedOff = existing.HandedOffAtUtc ?? now;
@@ -299,8 +399,6 @@ internal sealed class PrintMonitorController : IDisposable
                 trackedJobs[existing.JobId] = existing with { State = 9, HandedOffAtUtc = handedOff };
             }
         }
-
-        queuePaused = snapshot.Exists && snapshot.Paused;
 
         if (trackedJobs.Count == 0)
             return;
@@ -452,11 +550,14 @@ internal sealed class PrintMonitorController : IDisposable
     {
         if (restoringQueue || cancellingJobIds.Contains(jobId)) return;
         if (!trackedJobs.TryGetValue(jobId, out var job) || !job.Outstanding) return;
+        var isRemote = job.IsRemote;
         cancellingJobIds.Add(jobId);
         queueMessage = null;
         UpdateWindow();
 
-        _ = Task.Run(() => PrintSpooler.CancelJob(PrinterName, jobId)).ContinueWith(t =>
+        _ = Task.Run(async () => isRemote
+            ? await CancelRemoteJobAsync(jobId, lifetimeCts.Token)
+            : PrintSpooler.CancelJob(PrinterName, jobId)).ContinueWith(t =>
         {
             dispatcher.BeginInvoke(() =>
             {

@@ -82,7 +82,7 @@ if (-not $created -and -not (Test-LabQueue $printer)) {
 # Defaults belong to first installation only. Reinstall preserves user choices,
 # the default printer, the queue identity, and pending jobs.
 if ($created) {
-    Set-PrintConfiguration -PrinterName $name -PaperSize A4 -Color $false -DuplexingMode OneSided
+    Set-PrintConfiguration -PrinterName $name -PaperSize A4 -Color $true -DuplexingMode OneSided
 }
 $printer | Select-Object Name,PortName,DriverName | ConvertTo-Json -Compress
 """
