@@ -1,6 +1,6 @@
 [project]
 name = "hp-printer"
-version = "1.0.2"
+version = "1.0.3"
 description = "ICTHub authenticated IPP gateway and Windows/macOS printer installer"
 requires-python = ">=3.12,<3.13"
 dependencies = [
