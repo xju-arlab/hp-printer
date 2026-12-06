@@ -252,12 +252,20 @@ struct MonitorTelemetry: Decodable {
         var id: String { "\(name)-\(color ?? "")" }
     }
 
+    struct Calibration: Decodable, Equatable {
+        let needed: Bool
+        let stage: String?
+        let title: String?
+        let subtitle: String?
+    }
+
     let online: Bool
     let stale: Bool
     let stateLabel: String
     let paperLabel: String
     let supplies: [Supply]
     let suppliesApproximate: Bool?
+    let calibration: Calibration?
     let checkedAt: Date
 
     static func read() async -> Self? {
@@ -290,6 +298,19 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     @Published private(set) var queueMessage: String?
     @Published private(set) var restoringQueue = false
     @Published private(set) var telemetry: MonitorTelemetry?
+    @Published private(set) var manualGuideOpen = false
+
+    var showingGuide: Bool { manualGuideOpen || telemetry?.calibration?.needed == true }
+
+    func toggleGuide() {
+        manualGuideOpen.toggle()
+        resizePanel()
+    }
+
+    func dismissGuide() {
+        manualGuideOpen = false
+        resizePanel()
+    }
 
     let camera = MonitorCamera()
     private let log = Logger(subsystem: "top.icthub.printer", category: "monitor")
@@ -563,15 +584,19 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         telemetryTask = Task { [weak self] in
             let status = await MonitorTelemetry.read()
             guard !Task.isCancelled, let self else { return }
+            let priorGuide = self.showingGuide
             self.telemetry = status
             self.telemetryTask = nil
+            if self.showingGuide != priorGuide {
+                self.resizePanel()
+            }
         }
     }
 
     private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
-            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil)),
+            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil, showingGuide: showingGuide)),
                                       styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
             window.contentView = content
@@ -603,7 +628,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func resizePanel() {
         guard let panel else { return }
-        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil)
+        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil, showingGuide: showingGuide)
         if panel.frame.size != size {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
         }

@@ -4,7 +4,7 @@ import struct
 import httpx
 
 from hp_printer.ipp import Attribute, Group, parse, request
-from hp_printer.status import PrinterStatus, parse_cdm_supplies
+from hp_printer.status import PrinterStatus, parse_cdm_calibration, parse_cdm_supplies
 
 
 def test_active_print_defers_device_telemetry_until_cups_is_idle():
@@ -133,3 +133,22 @@ def test_parse_cdm_supplies_extracts_exact_cmyk_levels():
     }
     assert parse_cdm_supplies({}) == {}
     assert parse_cdm_supplies({"supplyStates": {"K": {"pctLevelRemaining": True}}}) == {}
+
+
+def test_parse_cdm_calibration_detects_intervention_alert():
+    active = parse_cdm_calibration({
+        "alerts": [
+            {"id": 65820, "category": "calibrationInProgress", "severity": "error"},
+        ]
+    })
+    assert active["needed"] is True
+    assert active["stage"] == "scan_sheet"
+    assert "对齐" in active["title"]
+
+    idle = parse_cdm_calibration({
+        "alerts": [
+            {"id": 1376503, "category": "cartridgeLow", "severity": "information"},
+        ]
+    })
+    assert idle["needed"] is False
+    assert idle["stage"] == "ready"

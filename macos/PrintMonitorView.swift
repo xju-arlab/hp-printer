@@ -6,9 +6,10 @@ struct PrintMonitorView: View {
     private static let cameraHeight = (width - 2 * padding) * 3 / 4
     private static let queueRowHeight: CGFloat = 35
     private static func queueHeight(_ rows: Int) -> CGFloat { CGFloat(min(rows, 3)) * queueRowHeight }
-    static func size(for jobs: Int, showingCamera: Bool, showingMessage: Bool) -> CGSize {
+    static func size(for jobs: Int, showingCamera: Bool, showingMessage: Bool, showingGuide: Bool = false) -> CGSize {
         let queue = jobs > 1 ? queueHeight(jobs - 1) + 47 : 0
-        return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue + (showingMessage ? 26 : 0))
+        let guide: CGFloat = showingGuide ? 222 : 0
+        return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue + guide + (showingMessage ? 26 : 0))
     }
     private static let beijingTime: DateFormatter = {
         let formatter = DateFormatter()
@@ -37,9 +38,19 @@ struct PrintMonitorView: View {
 
     var body: some View {
         let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil,
-                             showingMessage: controller.queueMessage != nil)
+                             showingMessage: controller.queueMessage != nil, showingGuide: controller.showingGuide)
         VStack(alignment: .leading, spacing: 12) {
             header
+            if controller.showingGuide {
+                let calib = controller.telemetry?.calibration
+                AlignmentGuideView(
+                    calibrationNeeded: calib?.needed == true,
+                    title: calib?.title ?? "",
+                    subtitle: calib?.subtitle ?? "",
+                    onDismiss: calib?.needed == true ? nil : { controller.dismissGuide() }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
             if let job = controller.job { taskCard(job) }
             if controller.queuePaused && controller.job?.outstanding == true {
                 queueRecovery
@@ -80,6 +91,17 @@ struct PrintMonitorView: View {
                 .accessibilityHidden(true)
             Text("HP DeskJet 4900").font(.system(size: 14, weight: .semibold))
             Spacer()
+            Button(action: controller.toggleGuide) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(controller.showingGuide ? accent : secondary)
+                    .frame(width: 28, height: 28)
+                    .background((controller.showingGuide ? accent.opacity(0.14) : Color.primary.opacity(0.05)), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("对齐与画质动画引导")
+            .help("对齐与彩打画质动画引导")
             Button(action: controller.close) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))

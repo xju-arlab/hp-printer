@@ -41,6 +41,12 @@ internal sealed record MonitorSupplyInfo(
     bool Low,
     Dictionary<string, int>? Channels);
 
+internal sealed record MonitorCalibrationInfo(
+    bool Needed,
+    string Stage,
+    string Title,
+    string Subtitle);
+
 internal sealed record MonitorTelemetrySnapshot(
     bool Online,
     bool Stale,
@@ -49,6 +55,7 @@ internal sealed record MonitorTelemetrySnapshot(
     string PaperLabel,
     bool SuppliesApproximate,
     List<MonitorSupplyInfo> Supplies,
+    MonitorCalibrationInfo? Calibration,
     DateTimeOffset CheckedAt)
 {
     public bool Current => Online && !Stale;
@@ -111,7 +118,22 @@ internal sealed class PrintMonitorController : IDisposable
     private string? queueMessage;
     private MonitorTelemetrySnapshot? telemetry;
     private BitmapImage? currentFrame;
+    private bool manualGuideOpen;
     private CancellationTokenSource? advanceCts;
+
+    private bool ShowingGuide => manualGuideOpen || telemetry?.Calibration?.Needed == true;
+
+    public void ToggleGuide()
+    {
+        manualGuideOpen = !manualGuideOpen;
+        UpdateWindow();
+    }
+
+    public void DismissGuide()
+    {
+        manualGuideOpen = false;
+        UpdateWindow();
+    }
 
     public PrintMonitorController(Dispatcher uiDispatcher)
     {
@@ -536,7 +558,8 @@ internal sealed class PrintMonitorController : IDisposable
             Telemetry: telemetry,
             CameraFrame: currentFrame,
             CameraActive: camera.Active,
-            CameraStatus: camera.Status));
+            CameraStatus: camera.Status,
+            ShowingGuide: ShowingGuide));
     }
 
     public void SelectJob(int jobId)
@@ -675,6 +698,16 @@ internal sealed class PrintMonitorController : IDisposable
                 }
             }
 
+            MonitorCalibrationInfo? calibration = null;
+            if (root.TryGetProperty("calibration", out var cal) && cal.ValueKind == JsonValueKind.Object)
+            {
+                calibration = new MonitorCalibrationInfo(
+                    Needed: Bool(cal, "needed"),
+                    Stage: Str(cal, "stage"),
+                    Title: Str(cal, "title"),
+                    Subtitle: Str(cal, "subtitle"));
+            }
+
             return new MonitorTelemetrySnapshot(
                 Online: Bool(root, "online"),
                 Stale: Bool(root, "stale"),
@@ -683,6 +716,7 @@ internal sealed class PrintMonitorController : IDisposable
                 PaperLabel: Str(root, "paperLabel"),
                 SuppliesApproximate: !root.TryGetProperty("suppliesApproximate", out var approx) || approx.ValueKind != JsonValueKind.False,
                 Supplies: supplies,
+                Calibration: calibration,
                 CheckedAt: checkedAt);
         }
         catch (Exception)
@@ -712,4 +746,5 @@ internal sealed record PrintMonitorViewState(
     MonitorTelemetrySnapshot? Telemetry,
     BitmapImage? CameraFrame,
     bool CameraActive,
-    string CameraStatus);
+    string CameraStatus,
+    bool ShowingGuide);

@@ -147,8 +147,44 @@ def apply_cdm_supplies(supplies: list[dict], cdm: dict[str, dict]) -> tuple[list
     return updated, applied
 
 
-async def fetch_lan_cdm_supplies(host: str) -> dict[str, dict]:
-    """Read exact ink assessment from the private LAN HP printer's self-signed HTTPS CDM."""
+def parse_cdm_calibration(payload: dict) -> dict:
+    """Detect whether the HP printer is waiting on semi-auto printhead alignment."""
+    alerts = payload.get("alerts")
+    if isinstance(alerts, list):
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            category = str(alert.get("category", "")).lower()
+            if "calibration" in category or "penalign" in category:
+                severity = str(alert.get("severity", "")).lower()
+                stage = "scan_sheet" if severity in ("error", "warning", "") else "printing_sheet"
+                return {
+                    "needed": True,
+                    "stage": stage,
+                    "title": "新墨盒需要喷头对齐",
+                    "subtitle": "取出刚打出的校准页，正面朝下放上扫描玻璃，按机身复印键即可完成",
+                }
+    return {"needed": False, "stage": "ready", "title": "", "subtitle": ""}
+
+
+async def _fetch_cdm_json(cdm_client: httpx.AsyncClient, url: str) -> dict:
+    try:
+        async with cdm_client.stream("GET", url) as response:
+            if response.status_code != 200:
+                return {}
+            raw = bytearray()
+            async for chunk in response.aiter_bytes():
+                raw.extend(chunk)
+                if len(raw) > MAX_CDM_BYTES:
+                    return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (httpx.HTTPError, ValueError, OSError):
+        return {}
+
+
+async def fetch_lan_cdm(host: str) -> dict:
+    """Read exact ink assessment and calibration alerts from the private LAN HP printer's CDM."""
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
@@ -160,24 +196,27 @@ async def fetch_lan_cdm_supplies(host: str) -> dict[str, dict]:
     ctx.verify_mode = ssl.CERT_NONE
     try:
         async with httpx.AsyncClient(verify=ctx, trust_env=False, timeout=2.5) as cdm_client:
-            async with cdm_client.stream("GET", f"https://{host}/cdm/supply/v1/supplyAssessment") as response:
-                if response.status_code != 200:
-                    return {}
-                raw = bytearray()
-                async for chunk in response.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > MAX_CDM_BYTES:
-                        return {}
-        return parse_cdm_supplies(json.loads(raw.decode("utf-8")))
+            assessment, alerts = await asyncio.gather(
+                _fetch_cdm_json(cdm_client, f"https://{host}/cdm/supply/v1/supplyAssessment"),
+                _fetch_cdm_json(cdm_client, f"https://{host}/cdm/alert/v1/alerts"),
+            )
+        supplies = parse_cdm_supplies(assessment)
+        calibration = parse_cdm_calibration(alerts)
+        return {"supplies": supplies, "calibration": calibration}
     except (httpx.HTTPError, ValueError, OSError):
         return {}
+
+
+async def fetch_lan_cdm_supplies(host: str) -> dict[str, dict]:
+    """Read exact ink assessment from the private LAN HP printer's self-signed HTTPS CDM."""
+    return (await fetch_lan_cdm(host)).get("supplies", {})
 
 
 class PrinterStatus:
     def __init__(self, cups_url, device_url=DEFAULT_DEVICE_URL, *, cdm_fetcher=None):
         self.cups_url = cups_url
         self.device_url = device_url
-        self._cdm_fetcher = cdm_fetcher or fetch_lan_cdm_supplies
+        self._cdm_fetcher = cdm_fetcher or fetch_lan_cdm
         self.lock = asyncio.Lock()
         self.checked_at = 0.0
         self.cached = None
@@ -237,10 +276,10 @@ class PrinterStatus:
                 # Single-interface IPP-over-USB: give CUPS exclusive use while printing.
                 device = {**self.last_reading("device"), "reachable": False,
                           "stale": True, "deferred": True}
-                cdm_supplies: dict[str, dict] = {}
+                cdm_raw: dict = {}
             elif not self._single_usb_channel:
                 host = urlsplit(self.device_url).hostname or ""
-                device, cdm_supplies = await asyncio.gather(
+                device, cdm_raw = await asyncio.gather(
                     self.read_source(client, "device", self.device_url),
                     self._cdm_fetcher(host),
                 )
@@ -249,7 +288,14 @@ class PrinterStatus:
                     device = await self.read_source(client, "device", DEFAULT_DEVICE_URL)
             else:
                 device = await self.read_source(client, "device", self.device_url)
-                cdm_supplies = {}
+                cdm_raw = {}
+
+            if isinstance(cdm_raw, dict) and ("supplies" in cdm_raw or "calibration" in cdm_raw):
+                cdm_supplies = cdm_raw.get("supplies") or {}
+                calibration = cdm_raw.get("calibration") or {"needed": False, "stage": "ready", "title": "", "subtitle": ""}
+            else:
+                cdm_supplies = cdm_raw if isinstance(cdm_raw, dict) else {}
+                calibration = {"needed": False, "stage": "ready", "title": "", "subtitle": ""}
 
             supplies, exact_supplies = apply_cdm_supplies(device["supplies"], cdm_supplies)
             if exact_supplies:
@@ -268,6 +314,7 @@ class PrinterStatus:
                 "paperLabel": reported["paperLabel"] if reported["reachable"] else "暂不可读",
                 "supplies": supplies, "suppliesApproximate": not exact_supplies,
                 "suppliesStale": device["stale"],
+                "calibration": calibration,
                 "source": "queue" if reported is queue else "device", "device": device, "queue": queue,
                 "paperReportsDiffer": (
                     device["paperEmpty"] != queue["paperEmpty"]

@@ -46,6 +46,7 @@ public partial class PrintMonitorWindow : Window
             RepeatBehavior = RepeatBehavior.Forever,
         };
 
+        GuideCard.DismissRequested += () => controller.DismissGuide();
         ApplyTheme();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SizeChanged += (_, _) =>
@@ -83,6 +84,7 @@ public partial class PrintMonitorWindow : Window
         currentJobId = state.CurrentJob?.JobId;
 
         RenderTaskCard(state);
+        RenderGuide(state);
         RenderRecoveryAndCamera(state);
         RenderTelemetry(state.Telemetry);
         RenderQueue(state);
@@ -152,6 +154,20 @@ public partial class PrintMonitorWindow : Window
         var cancelling = state.CancellingIds.Contains(job.JobId);
         TaskCancelButton.IsEnabled = !cancelling && !state.RestoringQueue;
         TaskCancelButton.Content = cancelling ? "取消中…" : "取消";
+    }
+
+    private void RenderGuide(PrintMonitorViewState state)
+    {
+        GuideIconText.Foreground = state.ShowingGuide ? accentBrush : secondaryText;
+        GuideButton.Background = state.ShowingGuide ? WithOpacity(accentBrush, 0.14) : Brushes.Transparent;
+        if (!state.ShowingGuide)
+        {
+            GuideCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var cal = state.Telemetry?.Calibration;
+        GuideCard.UpdateState(cal?.Needed == true, cal?.Title ?? "", cal?.Subtitle ?? "");
+        GuideCard.Visibility = Visibility.Visible;
     }
 
     private void RenderRecoveryAndCamera(PrintMonitorViewState state)
@@ -444,7 +460,9 @@ public partial class PrintMonitorWindow : Window
         PrinterBadge.Background = WithOpacity(accentBrush, 0.14);
         PrinterIconPath.Fill = accentBrush;
         HeaderTitle.Foreground = primaryText;
+        GuideIconText.Foreground = secondaryText;
         CloseIconPath.Stroke = secondaryText;
+        GuideCard.ApplyTheme(isDark, primaryText, secondaryText);
 
         TaskCard.Background = surfaceBg;
         TaskCancelButton.Background = WithOpacity(amberBrush, 0.14);
@@ -526,6 +544,8 @@ public partial class PrintMonitorWindow : Window
     {
         if (e.ButtonState == MouseButtonState.Pressed) DragMove();
     }
+
+    private void GuideButton_Click(object sender, RoutedEventArgs e) => controller.ToggleGuide();
 
     private void CloseButton_Click(object sender, RoutedEventArgs e) => controller.ClosePanel();
 
