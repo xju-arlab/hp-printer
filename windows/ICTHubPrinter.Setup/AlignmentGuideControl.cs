@@ -16,8 +16,9 @@ internal sealed class AlignmentGuideStage : FrameworkElement
     private static readonly Color EmeraldLight = Color.FromRgb(15, 148, 99);
     private static readonly Color AmberDark = Color.FromRgb(250, 184, 82);
     private static readonly Color AmberLight = Color.FromRgb(184, 110, 10);
-    private static readonly Color CoralMark = Color.FromRgb(232, 87, 71);
+    private static readonly Color CoralMark = Color.FromRgb(227, 82, 71);
     private static readonly Color MagentaColor = Color.FromRgb(219, 61, 138);
+    private static readonly Color CopyYellow = Color.FromRgb(242, 196, 41);
 
     private static readonly Typeface SemiBoldFace = new(
         new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"),
@@ -25,6 +26,9 @@ internal sealed class AlignmentGuideStage : FrameworkElement
     private static readonly Typeface BoldFace = new(
         new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"),
         FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+    private static readonly Typeface ItalicBoldFace = new(
+        new FontFamily("Segoe UI Variable Text, Segoe UI"),
+        FontStyles.Italic, FontWeights.Bold, FontStretches.Normal);
     private static readonly Typeface MonoBoldFace = new(
         new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
         FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
@@ -96,25 +100,22 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         var beat = Math.Min(2, (int)(t / 3.0));
         var p = (t - beat * 3.0) / 3.0;
 
-        // Hinged lid kinematics (overshoot open -> gravity-accelerated close)
         double lidAngle = 0;
         if (t >= 2.86 && t < 3.62)
-            lidAngle = EaseOutBack((t - 2.86) / 0.76, 0.75);
+            lidAngle = EaseOutBack((t - 2.86) / 0.76, 0.72);
         else if (t >= 3.62 && t < 5.08)
             lidAngle = 1.0 + Math.Sin((t - 3.62) * 3.0) * 0.006;
         else if (t >= 5.08 && t < 5.66)
             lidAngle = Math.Max(0.0, 1.0 - EaseInCubic((t - 5.08) / 0.58));
 
-        // Chassis landing cushion on lid close (t = 5.66s)
         double chassisDrop = 0;
         var dtClose = t - 5.66;
         if (dtClose >= 0 && dtClose < 0.34)
-            chassisDrop = Math.Sin(dtClose * 32.0) * Math.Exp(-dtClose * 14.0) * 1.9;
+            chassisDrop = Math.Sin(dtClose * 32.0) * Math.Exp(-dtClose * 14.0) * 1.8;
 
-        // Alignment sheet kinematics across Beat 0 -> Beat 1
         var sheetVisible = false;
-        var sheetX = -22.0;
-        var sheetY = 30.0;
+        var sheetX = 8.0;
+        var sheetY = 26.0;
         var sheetRot = 0.0;
         var sheetSX = 1.0;
         var sheetSY = 0.72;
@@ -128,11 +129,11 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             sheetVisible = true;
             sheetClipSlot = t < 1.02;
             var eject = EaseOutQuint(Clamp((t - 0.16) / 0.86, 0, 1));
-            var settle = t > 0.92 ? Math.Exp(-(t - 0.92) * 11.0) * Math.Sin((t - 0.92) * 24.0) * 1.4 : 0.0;
-            sheetX = -24.0;
-            sheetY = 10.0 + eject * 22.0 + settle;
-            sheetSX = 0.96 + eject * 0.08;
-            sheetSY = 0.44 + eject * 0.42;
+            var settle = t > 0.92 ? Math.Exp(-(t - 0.92) * 11.0) * Math.Sin((t - 0.92) * 24.0) * 1.3 : 0.0;
+            sheetX = 10.0;
+            sheetY = 12.0 + eject * 21.0 + settle;
+            sheetSX = 0.94 + eject * 0.08;
+            sheetSY = 0.42 + eject * 0.40;
             sheetLift = 0.06;
             sheetFaceDown = false;
         }
@@ -140,18 +141,18 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         {
             sheetVisible = true;
             var u = (t - 1.55) / 1.40;
-            var dip = u < 0.14 ? Math.Sin((u / 0.14) * Math.PI) * 3.8 : 0.0;
+            var dip = u < 0.14 ? Math.Sin((u / 0.14) * Math.PI) * 3.6 : 0.0;
             var arc = EaseInOutCubic(Clamp((u - 0.10) / 0.90, 0, 1));
             var flipU = EaseInOutQuart(Clamp((u - 0.26) / 0.56, 0, 1));
             var theta = flipU * Math.PI;
             sheetFaceDown = theta > Math.PI * 0.5;
 
             var apexLift = Math.Sin(arc * Math.PI) * 14.0;
-            sheetX = -24.0 + arc * 42.0;
-            sheetY = 32.0 + dip - arc * 48.0 - apexLift;
-            sheetRot = -Math.Sin(arc * Math.PI) * 6.5;
-            sheetSX = Math.Max(0.08, Math.Abs(Math.Cos(theta)) * 1.04);
-            sheetSY = 0.86 - arc * 0.22 + Math.Sin(theta) * 0.08;
+            sheetX = 10.0 + arc * 28.0;
+            sheetY = 33.0 + dip - arc * 48.0 - apexLift;
+            sheetRot = -Math.Sin(arc * Math.PI) * 6.0;
+            sheetSX = Math.Max(0.08, Math.Abs(Math.Cos(theta)) * 1.02);
+            sheetSY = 0.82 - arc * 0.22 + Math.Sin(theta) * 0.08;
             sheetLift = 0.06 + arc * 0.72 + Math.Sin(arc * Math.PI) * 0.22;
         }
         else if (t < 5.55)
@@ -159,11 +160,11 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             sheetVisible = true;
             var travelU = EaseInOutCubic(Clamp((t - 3.35) / 1.15, 0, 1));
             var arcH = Math.Sin(travelU * Math.PI) * 9.0;
-            sheetX = 18.0 - travelU * 4.5;
-            sheetY = -16.0 + travelU * 9.5 - arcH;
-            sheetRot = (1.0 - travelU) * -3.0;
-            sheetSX = 1.04 - travelU * 0.14;
-            sheetSY = 0.64 - travelU * 0.28;
+            sheetX = 38.0 + travelU * 4.5;
+            sheetY = -15.0 + travelU * 9.0 - arcH;
+            sheetRot = (1.0 - travelU) * -2.8;
+            sheetSX = 1.02 - travelU * 0.12;
+            sheetSY = 0.60 - travelU * 0.25;
             sheetFaceDown = true;
             sheetLift = Math.Max(0.0, (1.0 - travelU) * 0.78);
             if (t > 5.28)
@@ -221,8 +222,8 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         dc.PushClip(clip);
         try
         {
-            var topCol = isDark ? Color.FromRgb(21, 25, 33) : Color.FromRgb(245, 243, 239);
-            var botCol = isDark ? Color.FromRgb(13, 16, 22) : Color.FromRgb(232, 228, 222);
+            var topCol = isDark ? Color.FromRgb(21, 25, 33) : Color.FromRgb(245, 244, 241);
+            var botCol = isDark ? Color.FromRgb(13, 16, 22) : Color.FromRgb(232, 229, 224);
             dc.DrawRoundedRectangle(new LinearGradientBrush(topCol, botCol, 90), null, new Rect(0, 0, w, h), 11, 11);
 
             DrawStudioBackdrop(dc, w, h);
@@ -246,7 +247,7 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         for (double y = 18; y < h; y += 18) dc.DrawLine(gridPen, new Point(0, y), new Point(w, y));
 
         var horizonY = h * 0.72;
-        var deskBrush = new SolidColorBrush(isDark ? Color.FromArgb(135, 29, 34, 43) : Color.FromArgb(185, 220, 216, 209));
+        var deskBrush = new SolidColorBrush(isDark ? Color.FromArgb(135, 29, 34, 43) : Color.FromArgb(185, 221, 218, 213));
         dc.DrawRectangle(deskBrush, null, new Rect(0, horizonY, w, h - horizonY));
         dc.DrawLine(new Pen(new SolidColorBrush(isDark ? Color.FromArgb(16, 255, 255, 255) : Color.FromArgb(20, 0, 0, 0)), 0.7),
             new Point(0, horizonY), new Point(w, horizonY));
@@ -257,11 +258,10 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         var pose = EvaluateAlignment(elapsedSeconds);
         var emerald = isDark ? EmeraldDark : EmeraldLight;
 
-        // Overhead studio softbox keylight
-        var lightOrigin = new Point(w * (pose.Beat == 0 ? 0.44 : pose.Beat == 1 ? 0.50 : 0.66), h * 0.24);
+        var lightOrigin = new Point(w * (pose.Beat == 0 ? 0.52 : pose.Beat == 1 ? 0.60 : 0.30), h * 0.26);
         var accentHalo = (pose.Beat == 2 && pose.AlignedGlow > 0.1)
-            ? Color.FromArgb((byte)(28 * pose.AlignedGlow), emerald.R, emerald.G, emerald.B)
-            : Color.FromArgb((byte)(isDark ? 20 : 12), HpBlue.R, HpBlue.G, HpBlue.B);
+            ? Color.FromArgb((byte)(30 * pose.AlignedGlow), emerald.R, emerald.G, emerald.B)
+            : Color.FromArgb((byte)(isDark ? 22 : 12), HpBlue.R, HpBlue.G, HpBlue.B);
         var keylight = new RadialGradientBrush
         {
             GradientOrigin = lightOrigin,
@@ -279,9 +279,9 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         dc.DrawRectangle(keylight, null, new Rect(0, 0, w, h));
 
         var cx = w * 0.50;
-        var cy = h * 0.59 + pose.ChassisDrop;
+        var cy = h * 0.58 + pose.ChassisDrop;
 
-        DrawPrinterChassis(dc, cx, cy, pose, emerald);
+        DrawPrinter4926Chassis(dc, cx, cy, pose, emerald);
 
         if (pose.SheetVisible && pose.Beat >= 1)
             DrawAlignmentSheet(dc, new Point(cx + pose.SheetX, cy + pose.SheetY), pose);
@@ -312,11 +312,10 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         var stepNum = pose.Beat == 0 ? "01" : pose.Beat == 1 ? "02" : "03";
         var stepCopy = pose.Beat == 0 ? "取出蓝黑校准页 · 翻转朝下"
             : pose.Beat == 1 ? "紧贴扫描玻璃右前角 ◢"
-            : "合盖按复印键 · 光学扫描";
+            : "合盖按左侧复印键 · 光学扫描";
         var numFt = MakeText(stepNum, 9.5, MonoBoldFace, new SolidColorBrush(pose.Beat == 2 && pose.AlignedGlow > 0.3 ? emerald : HpBlue));
         var copyFt = MakeText(stepCopy, 9.8, SemiBoldFace, new SolidColorBrush(isDark ? Color.FromArgb(230, 255, 255, 255) : Color.FromArgb(224, InkBlack.R, InkBlack.G, InkBlack.B)));
-        var pillW = numFt.Width + copyFt.Width + 22;
-        var pillRect = new Rect(8, 8, pillW, 21);
+        var pillRect = new Rect(8, 8, numFt.Width + copyFt.Width + 22, 21);
         dc.DrawRoundedRectangle(
             new SolidColorBrush(isDark ? Color.FromArgb(110, 0, 0, 0) : Color.FromArgb(215, 255, 255, 255)),
             new Pen(new SolidColorBrush(isDark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0)), 0.7),
@@ -328,16 +327,21 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         if (pose.Beat == 0 && pose.CycleTime > 0.85 && pose.CycleTime < 1.80)
         {
             var show = Math.Min(1.0, (pose.CycleTime - 0.85) / 0.22) * Math.Min(1.0, (1.80 - pose.CycleTime) / 0.22);
-            DrawEditorialBadge(dc, "蓝黑校准块", HpBlue, w - 82, h * 0.50 + 36 + (1 - show) * 6, show);
+            DrawEditorialBadge(dc, "蓝黑校准块", HpBlue, w - 76, h * 0.50 + 34 + (1 - show) * 6, show);
         }
         else if (pose.Beat == 1 && pose.CornerLock > 0.55)
         {
             var show = Clamp((pose.CornerLock - 0.55) / 0.45, 0, 1);
-            DrawEditorialBadge(dc, "对齐右前角 ◢", HpBlue, w - 86, h * 0.50 - 38 + (1 - show) * 6, show);
+            DrawEditorialBadge(dc, "对齐右前角 ◢", HpBlue, w - 82, h * 0.50 - 50 + (1 - show) * 6, show);
+        }
+        else if (pose.Beat == 2 && pose.CopyPress > 0.15 && pose.AlignedGlow < 0.05)
+        {
+            var show = Clamp(pose.CopyPress / 0.6, 0, 1);
+            DrawEditorialBadge(dc, "按左侧复印键", HpBlue, 22, h * 0.50 + 34 + (1 - show) * 6, show);
         }
         else if (pose.Beat == 2 && pose.AlignedGlow > 0.02)
         {
-            DrawEditorialBadge(dc, "✓ 喷头已光学对齐", emerald, w - 102, h * 0.50 - 42 + (1 - pose.BadgeLift) * 10, pose.AlignedGlow);
+            DrawEditorialBadge(dc, "✓ 喷头已光学对齐", emerald, w - 98, h * 0.50 - 42 + (1 - pose.BadgeLift) * 10, pose.AlignedGlow);
         }
     }
 
@@ -346,7 +350,7 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         if (opacity <= 0.01) return;
         dc.PushOpacity(opacity);
         var ft = MakeText(text, 9.5, SemiBoldFace, new SolidColorBrush(tint));
-        var rect = new Rect(left - 12, centerY - 10.5, ft.Width + 16, 21);
+        var rect = new Rect(left - 10, centerY - 10.5, ft.Width + 16, 21);
         dc.DrawRoundedRectangle(
             new SolidColorBrush(isDark ? Color.FromArgb(236, 18, 23, 33) : Color.FromArgb(244, 255, 255, 255)),
             new Pen(new SolidColorBrush(Color.FromArgb(115, tint.R, tint.G, tint.B)), 0.85),
@@ -355,56 +359,129 @@ internal sealed class AlignmentGuideStage : FrameworkElement
         dc.Pop();
     }
 
-    private void DrawPrinterChassis(DrawingContext dc, double cx, double cy, AlignmentPose pose, Color emerald)
+    private void DrawPrinter4926Chassis(DrawingContext dc, double cx, double cy, AlignmentPose pose, Color emerald)
     {
-        // Grounded contact shadow
-        dc.DrawEllipse(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 115 : 36), 0, 0, 0)), null,
-            new Point(cx, cy + 32.5), 96, 7.5);
+        // 1. Soft grounded contact shadow
+        dc.DrawEllipse(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 118 : 38), 0, 0, 0)), null,
+            new Point(cx, cy + 35.5), 84, 6.5);
 
-        // Lower charcoal core base
-        var baseRect = new Rect(cx - 88, cy + 4, 176, 28);
-        dc.DrawRoundedRectangle(
-            new LinearGradientBrush(Color.FromRgb(54, 61, 74), Color.FromRgb(33, 38, 48), 90),
-            null, baseRect, 8, 8);
+        // 2. Angled rear paper input tray + standing white A4 paper stack
+        var rearSupport = MakePolygon(
+            new Point(cx - 32, cy - 17),
+            new Point(cx + 52, cy - 17),
+            new Point(cx + 48, cy - 35),
+            new Point(cx - 28, cy - 35));
+        dc.DrawGeometry(new LinearGradientBrush(Color.FromRgb(184, 189, 196), Color.FromRgb(158, 163, 173), 90), null, rearSupport);
 
-        // Matte ceramic-white upper shell deck
-        var upperDeck = MakePolygon(
-            new Point(cx - 82, cy - 18),
-            new Point(cx + 82, cy - 18),
-            new Point(cx + 92, cy + 10),
-            new Point(cx - 92, cy + 10));
+        var paperStack = MakePolygon(
+            new Point(cx - 24, cy - 17),
+            new Point(cx + 44, cy - 17),
+            new Point(cx + 41, cy - 41),
+            new Point(cx - 21, cy - 41));
         dc.DrawGeometry(
-            new LinearGradientBrush(Color.FromRgb(246, 245, 242), Color.FromRgb(224, 222, 218), 90),
-            new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 90 : 36), 0, 0, 0)), 0.9),
-            upperDeck);
+            new LinearGradientBrush(Color.FromRgb(252, 252, 251), Color.FromRgb(232, 235, 237), 90),
+            new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 72 : 30), 0, 0, 0)), 0.7),
+            paperStack);
 
-        // Front ivory fascia bezel lip
+        // 3. Soft-white tapered rounded bathtub lower shell (HP DeskJet 4926 silhouette)
+        var tub = new StreamGeometry();
+        using (var g = tub.Open())
+        {
+            g.BeginFigure(new Point(cx - 93, cy + 5), true, true);
+            g.LineTo(new Point(cx + 93, cy + 5), true, true);
+            g.QuadraticBezierTo(new Point(cx + 91, cy + 28), new Point(cx + 80, cy + 33), true, true);
+            g.QuadraticBezierTo(new Point(cx + 75, cy + 36), new Point(cx + 66, cy + 36), true, true);
+            g.LineTo(new Point(cx - 66, cy + 36), true, true);
+            g.QuadraticBezierTo(new Point(cx - 75, cy + 36), new Point(cx - 80, cy + 33), true, true);
+            g.QuadraticBezierTo(new Point(cx - 91, cy + 28), new Point(cx - 93, cy + 5), true, true);
+        }
+        tub.Freeze();
+        var tubBrush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.5, 0),
+            EndPoint = new Point(0.5, 1),
+            GradientStops =
+            {
+                new GradientStop(Color.FromRgb(241, 242, 244), 0),
+                new GradientStop(Color.FromRgb(223, 225, 228), 0.55),
+                new GradientStop(Color.FromRgb(205, 208, 211), 1),
+            },
+        };
+        dc.DrawGeometry(tubBrush, new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 86 : 40), 0, 0, 0)), 0.85), tub);
+
+        // Subtle front-left model label pill
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(184, 189, 196)), null,
+            new Rect(cx - 83, cy + 10.5, 22, 3.5), 1.4, 1.4);
+
+        // 4. Front recessed output cavity + fold-down white tray + central paper catcher tongue
         dc.DrawRoundedRectangle(
-            new LinearGradientBrush(Color.FromRgb(240, 237, 232), Color.FromRgb(212, 209, 204), 90),
-            null, new Rect(cx - 92, cy + 7, 184, 9), 4, 4);
+            new LinearGradientBrush(Color.FromRgb(107, 112, 122), Color.FromRgb(61, 66, 76), 90),
+            null, new Rect(cx - 44, cy + 14, 98, 17), 3.5, 3.5);
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(33, 36, 43)), null,
+            new Rect(cx - 39, cy + 16, 88, 4.5), 2, 2);
 
-        // Recessed smoked optical flatbed glass
+        var tray = MakePolygon(
+            new Point(cx - 43, cy + 28),
+            new Point(cx + 53, cy + 28),
+            new Point(cx + 57, cy + 36),
+            new Point(cx - 47, cy + 36));
+        dc.DrawGeometry(
+            new LinearGradientBrush(Color.FromRgb(247, 249, 250), Color.FromRgb(227, 230, 233), 90),
+            new Pen(new SolidColorBrush(Color.FromArgb(36, 0, 0, 0)), 0.65),
+            tray);
+
+        var extender = MakePolygon(
+            new Point(cx + 2, cy + 34.5),
+            new Point(cx + 18, cy + 34.5),
+            new Point(cx + 21, cy + 42.5),
+            new Point(cx + 4, cy + 42.5));
+        dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(242, 245, 247)),
+            new Pen(new SolidColorBrush(Color.FromArgb(38, 0, 0, 0)), 0.6), extender);
+
+        // 5. Cool dove-grey top deck with crisp white outer rim lip
+        var topDeck = new StreamGeometry();
+        using (var g = topDeck.Open())
+        {
+            g.BeginFigure(new Point(cx - 80, cy - 18), true, true);
+            g.LineTo(new Point(cx + 80, cy - 18), true, true);
+            g.QuadraticBezierTo(new Point(cx + 86, cy - 17), new Point(cx + 88, cy - 11), true, true);
+            g.LineTo(new Point(cx + 93, cy + 6), true, true);
+            g.QuadraticBezierTo(new Point(cx + 92, cy + 9), new Point(cx + 86, cy + 9), true, true);
+            g.LineTo(new Point(cx - 86, cy + 9), true, true);
+            g.QuadraticBezierTo(new Point(cx - 92, cy + 9), new Point(cx - 93, cy + 6), true, true);
+            g.LineTo(new Point(cx - 88, cy - 11), true, true);
+            g.QuadraticBezierTo(new Point(cx - 86, cy - 17), new Point(cx - 80, cy - 18), true, true);
+        }
+        topDeck.Freeze();
+        dc.DrawGeometry(
+            new LinearGradientBrush(Color.FromRgb(163, 168, 176), Color.FromRgb(143, 148, 158), 90),
+            new Pen(new SolidColorBrush(Color.FromRgb(242, 245, 247)), 1.5),
+            topDeck);
+
+        // 6. Left-side vertical control column (Power, mini LCD, Cancel, Wi-Fi blue LED, CMY Color Copy, Black Copy)
+        DrawLeftControlColumn(dc, cx, cy, pose, emerald);
+
+        // 7. Right-side recessed smoked flatbed glass
         var glassPoly = MakePolygon(
-            new Point(cx - 68, cy - 15),
-            new Point(cx + 44, cy - 15),
-            new Point(cx + 48, cy + 3),
-            new Point(cx - 72, cy + 3));
+            new Point(cx - 50, cy - 15),
+            new Point(cx + 74, cy - 15),
+            new Point(cx + 78, cy + 4),
+            new Point(cx - 52, cy + 4));
         dc.DrawGeometry(
-            new LinearGradientBrush(Color.FromRgb(26, 36, 51), Color.FromRgb(38, 54, 71), 35),
+            new LinearGradientBrush(Color.FromRgb(26, 36, 51), Color.FromRgb(41, 56, 74), 35),
             new Pen(new SolidColorBrush(Color.FromArgb(56, 255, 255, 255)), 0.7),
             glassPoly);
 
-        // Subtle diagonal glass specular sheen
         var sheen = MakePolygon(
-            new Point(cx - 44, cy - 15),
-            new Point(cx - 22, cy - 15),
-            new Point(cx - 36, cy + 3),
-            new Point(cx - 56, cy + 3));
+            new Point(cx - 18, cy - 15),
+            new Point(cx + 8, cy - 15),
+            new Point(cx - 6, cy + 4),
+            new Point(cx - 30, cy + 4));
         dc.DrawGeometry(new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)), null, sheen);
 
-        // Front-right corner alignment L-bracket + engraved triangle mark
-        var cornerX = cx + 47.0;
-        var cornerY = cy + 2.5;
+        // 8. Front-right corner alignment L-bracket + triangle mark
+        var cornerX = cx + 76.5;
+        var cornerY = cy + 3.2;
         var lGeo = new StreamGeometry();
         using (var gctx = lGeo.Open())
         {
@@ -435,55 +512,91 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             dc.DrawEllipse(new SolidColorBrush(Color.FromArgb((byte)(62 * pose.CornerLock), HpBlue.R, HpBlue.G, HpBlue.B)),
                 null, new Point(cornerX, cornerY), r, r);
         }
+    }
 
-        // Front output paper slot cavity + tray lip
-        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(18, 20, 28)), null,
-            new Rect(cx - 64, cy + 16, 82, 7), 3, 3);
-        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(87, 94, 107)), null,
-            new Rect(cx - 56, cy + 25, 66, 3.5), 1.8, 1.8);
+    private static void DrawLeftControlColumn(DrawingContext dc, double cx, double cy, AlignmentPose pose, Color emerald)
+    {
+        var panel = MakePolygon(
+            new Point(cx - 79, cy - 15.5),
+            new Point(cx - 64, cy - 15.5),
+            new Point(cx - 69.5, cy + 6.0),
+            new Point(cx - 85.5, cy + 6.0));
+        dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(173, 178, 186)),
+            new Pen(new SolidColorBrush(Color.FromArgb(66, 0, 0, 0)), 0.65), panel);
 
-        // Right control deck + status LED + tactile Copy button
-        var deckRect = new Rect(cx + 52, cy - 11, 32, 18);
-        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(41, 48, 61)),
-            new Pen(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)), 0.6), deckRect, 4, 4);
+        Point ColPt(double u) => new((cx - 71.5) - u * 6.0, (cy - 14.0) + u * 18.2);
 
-        var ledColor = pose.AlignedGlow > 0.25 ? emerald : (pose.ScanProgress >= 0 ? HpBlue : Color.FromRgb(115, 209, 245));
-        dc.DrawEllipse(new SolidColorBrush(ledColor), null, new Point(deckRect.Left + 6.8, deckRect.Top + 5.8), 1.8, 1.8);
+        // 1. Power button (top/rear)
+        var pwr = ColPt(0.04);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(242, 255, 255, 255)), null, pwr, 2.3, 1.5);
 
-        var copyCenter = new Point(deckRect.Right - 10, deckRect.Top + deckRect.Height / 2 + 1 + pose.CopyPress * 1.8);
+        // 2. Mini monochrome LCD window
+        var lcdC = ColPt(0.23);
+        var lcd = MakePolygon(
+            new Point(lcdC.X - 4.2, lcdC.Y - 2.4),
+            new Point(lcdC.X + 4.4, lcdC.Y - 2.4),
+            new Point(lcdC.X + 3.4, lcdC.Y + 2.6),
+            new Point(lcdC.X - 5.2, lcdC.Y + 2.6));
+        dc.DrawGeometry(
+            new SolidColorBrush(pose.AlignedGlow > 0.3 ? Color.FromRgb(41, 97, 76) : Color.FromRgb(84, 92, 89)),
+            new Pen(new SolidColorBrush(Color.FromArgb(90, 0, 0, 0)), 0.5), lcd);
+
+        // 3. Cancel (red ×) & Wi-Fi (with blue LED)
+        var xPt = ColPt(0.45);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(156, 161, 168)), null, xPt, 2.3, 1.5);
+        dc.DrawEllipse(null, new Pen(new SolidColorBrush(CoralMark), 0.9), xPt, 1.0, 0.7);
+
+        var wifiPt = ColPt(0.60);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(156, 161, 168)), null, wifiPt, 2.3, 1.5);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(38, 148, 255)), null, new Point(wifiPt.X - 4.2, wifiPt.Y), 1.0, 1.0);
+
+        // 4. Color Copy button (authentic CMY tri-color ring!)
+        var cBase = ColPt(0.77);
+        var cPt = new Point(cBase.X, cBase.Y + (pose.Beat == 2 ? pose.CopyPress * 1.4 : 0.0));
         if (pose.CopyRipple > 0.01 && pose.CopyRipple < 0.98)
         {
-            var r = 6.5 + pose.CopyRipple * 18.0;
+            var r = 5.5 + pose.CopyRipple * 18.0;
             dc.DrawEllipse(null,
-                new Pen(new SolidColorBrush(Color.FromArgb((byte)(184 * (1.0 - pose.CopyRipple)), HpBlue.R, HpBlue.G, HpBlue.B)), 1.5),
-                copyCenter, r, r);
+                new Pen(new SolidColorBrush(Color.FromArgb((byte)(198 * (1.0 - pose.CopyRipple)), HpBlue.R, HpBlue.G, HpBlue.B)), 1.5),
+                cPt, r, r * 0.72);
         }
-        if (pose.CopyPress < 0.8)
-        {
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(115, 0, 0, 0)), null,
-                new Rect(copyCenter.X - 6.8, copyCenter.Y - 5.2 + (1.0 - pose.CopyPress) * 1.4, 13.6, 11.6), 5.5, 5.5);
-        }
-        var btnFill = pose.Beat == 2 ? (pose.AlignedGlow > 0.3 ? emerald : HpBlue) : Color.FromRgb(76, 87, 102);
-        var btnBrush = new SolidColorBrush(btnFill);
-        dc.DrawRoundedRectangle(btnBrush, new Pen(new SolidColorBrush(Color.FromArgb(140, 255, 255, 255)), 0.7),
-            new Rect(copyCenter.X - 6.5, copyCenter.Y - 5.8, 13.0, 11.6), 5.5, 5.5);
+        dc.DrawEllipse(new SolidColorBrush(pose.Beat == 2 && pose.AlignedGlow > 0.3 ? emerald : Color.FromRgb(204, 209, 217)),
+            null, cPt, 4.4, 2.7);
+        DrawArc(dc, cPt, 3.6, 140, 260, HpBlue, 1.25);
+        DrawArc(dc, cPt, 3.6, 260, 380, MagentaColor, 1.25);
+        DrawArc(dc, cPt, 3.6, 20, 140, CopyYellow, 1.25);
 
-        // Authentic HP Copy button two-page glyph
-        dc.DrawRoundedRectangle(null, new Pen(new SolidColorBrush(Color.FromArgb(218, 255, 255, 255)), 0.8),
-            new Rect(copyCenter.X - 3.0, copyCenter.Y - 3.2, 4.0, 4.8), 0.8, 0.8);
-        dc.DrawRoundedRectangle(btnBrush, new Pen(Brushes.White, 0.9),
-            new Rect(copyCenter.X - 1.0, copyCenter.Y - 1.6, 4.0, 4.8), 0.8, 0.8);
+        // 5. Black Copy button (very front-left, bold charcoal ring)
+        var blkPt = ColPt(0.95);
+        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(194, 199, 207)),
+            new Pen(new SolidColorBrush(Color.FromRgb(51, 56, 66)), 1.3), blkPt, 4.2, 2.5);
+    }
+
+    private static void DrawArc(DrawingContext dc, Point center, double radius, double startDeg, double endDeg, Color color, double thickness)
+    {
+        var startRad = startDeg * Math.PI / 180.0;
+        var endRad = endDeg * Math.PI / 180.0;
+        var start = new Point(center.X + Math.Cos(startRad) * radius, center.Y + Math.Sin(startRad) * radius);
+        var end = new Point(center.X + Math.Cos(endRad) * radius, center.Y + Math.Sin(endRad) * radius);
+        var geo = new StreamGeometry();
+        using (var g = geo.Open())
+        {
+            g.BeginFigure(start, false, false);
+            g.ArcTo(end, new Size(radius, radius), 0, (endDeg - startDeg) > 180, SweepDirection.Clockwise, true, false);
+        }
+        geo.Freeze();
+        dc.DrawGeometry(null, new Pen(new SolidColorBrush(color), thickness), geo);
     }
 
     private void DrawScannerLid(DrawingContext dc, double cx, double cy, double lidOpen)
     {
-        var hingeY = cy - 17.0;
-        var leftX = cx - 76.0;
-        var rightX = cx + 48.0;
-        var openHeight = lidOpen * 34.0;
-        var closedDepth = (1.0 - lidOpen) * 21.0;
+        var hingeY = cy - 16.5;
+        var leftX = cx - 55.0;
+        var rightX = cx + 78.0;
+        var openHeight = lidOpen * 35.0;
+        var closedDepth = (1.0 - lidOpen) * 21.5;
         var frontY = lidOpen > 0.02 ? (hingeY - openHeight) : (hingeY + closedDepth);
-        var topTaper = lidOpen * 7.0;
+        var topTaper = lidOpen * 6.5;
 
         if (lidOpen > 0.04 && lidOpen < 0.98)
         {
@@ -503,8 +616,8 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                 new Point(rightX - topTaper, frontY),
                 new Point(leftX + topTaper, frontY));
             dc.DrawGeometry(
-                new LinearGradientBrush(Color.FromRgb(235, 232, 227), Color.FromRgb(250, 249, 245), 90),
-                new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 90 : 42), 0, 0, 0)), 0.9),
+                new LinearGradientBrush(Color.FromRgb(235, 236, 238), Color.FromRgb(251, 252, 253), 90),
+                new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 86 : 42), 0, 0, 0)), 0.85),
                 lid);
 
             if (openHeight > 14)
@@ -514,31 +627,41 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     new Point(rightX - 10, hingeY - 4),
                     new Point(rightX - topTaper - 8, frontY + 5),
                     new Point(leftX + topTaper + 10, frontY + 5));
-                dc.DrawGeometry(new SolidColorBrush(Color.FromArgb(210, 255, 255, 255)),
+                dc.DrawGeometry(new SolidColorBrush(Color.FromArgb(220, 255, 255, 255)),
                     new Pen(new SolidColorBrush(Color.FromArgb(22, 0, 0, 0)), 0.6), pad);
             }
         }
         else
         {
-            var lid = MakePolygon(
-                new Point(leftX, hingeY),
-                new Point(rightX, hingeY),
-                new Point(rightX + 3, hingeY + closedDepth),
-                new Point(leftX - 3, hingeY + closedDepth));
+            var lid = new StreamGeometry();
+            using (var g = lid.Open())
+            {
+                g.BeginFigure(new Point(leftX + 4, hingeY), true, true);
+                g.LineTo(new Point(rightX - 4, hingeY), true, true);
+                g.QuadraticBezierTo(new Point(rightX + 2, hingeY + 4), new Point(rightX + 3, hingeY + closedDepth - 4), true, true);
+                g.QuadraticBezierTo(new Point(rightX + 2, hingeY + closedDepth), new Point(rightX - 3, hingeY + closedDepth), true, true);
+                g.LineTo(new Point(leftX + 1, hingeY + closedDepth), true, true);
+                g.QuadraticBezierTo(new Point(leftX - 4, hingeY + closedDepth), new Point(leftX - 4, hingeY + closedDepth - 4), true, true);
+                g.QuadraticBezierTo(new Point(leftX - 1, hingeY + 3), new Point(leftX + 4, hingeY), true, true);
+            }
+            lid.Freeze();
             dc.DrawGeometry(
-                new LinearGradientBrush(Color.FromRgb(250, 249, 246), Color.FromRgb(228, 226, 223), 90),
-                new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 76 : 36), 0, 0, 0)), 0.8),
+                new LinearGradientBrush(Color.FromRgb(251, 252, 253), Color.FromRgb(233, 235, 238), 90),
+                new Pen(new SolidColorBrush(Color.FromArgb((byte)(isDark ? 76 : 40), 0, 0, 0)), 0.85),
                 lid);
-            dc.DrawLine(new Pen(new SolidColorBrush(Color.FromArgb(24, 0, 0, 0)), 0.7),
-                new Point(leftX + 6, hingeY + closedDepth - 2),
-                new Point(rightX - 4, hingeY + closedDepth - 2));
+
+            var logoCx = (leftX + rightX) * 0.5;
+            var logoCy = hingeY + closedDepth * 0.48;
+            dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(158, 163, 173)), null, new Point(logoCx, logoCy), 6.5, 3.8);
+            var hpFt = MakeText("hp", 6.5, ItalicBoldFace, Brushes.White);
+            dc.DrawText(hpFt, new Point(logoCx - hpFt.Width / 2, logoCy - hpFt.Height / 2));
         }
     }
 
     private static void DrawOpticalScanBeam(DrawingContext dc, double cx, double cy, double progress)
     {
-        var minX = cx - 72.0;
-        var maxX = cx + 44.0;
+        var minX = cx - 53.0;
+        var maxX = cx + 75.0;
         var beamX = minX + progress * (maxX - minX);
         var seamTrailW = Math.Min(38.0, beamX - minX);
         if (seamTrailW > 1)
@@ -554,7 +677,7 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     new GradientStop(Color.FromRgb(184, 245, 255), 1),
                 },
             };
-            dc.DrawRoundedRectangle(seamBrush, null, new Rect(beamX - seamTrailW, cy + 1.5, seamTrailW, 4.5), 2, 2);
+            dc.DrawRoundedRectangle(seamBrush, null, new Rect(beamX - seamTrailW, cy + 2.5, seamTrailW, 4.2), 2, 2);
 
             var washW = seamTrailW * 0.85;
             var washBrush = new LinearGradientBrush
@@ -568,17 +691,17 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     new GradientStop(Color.FromArgb(92, HpBlue.R, HpBlue.G, HpBlue.B), 1),
                 },
             };
-            dc.DrawRoundedRectangle(washBrush, null, new Rect(beamX - washW, cy - 16, washW, 19), 2, 2);
+            dc.DrawRoundedRectangle(washBrush, null, new Rect(beamX - washW, cy - 15.5, washW, 19.5), 2, 2);
         }
         dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(230, HpBlue.R, HpBlue.G, HpBlue.B)), null,
-            new Rect(beamX - 1.4, cy - 16, 2.8, 22.5), 1.4, 1.4);
+            new Rect(beamX - 1.4, cy - 15.5, 2.8, 22.0), 1.4, 1.4);
         dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(242, 191, 247, 255)), null,
-            new Point(beamX, cy + 3.8), 5.5, 2.6);
+            new Point(beamX, cy + 4.5), 5.5, 2.5);
     }
 
     private static void DrawCopyTouchCue(DrawingContext dc, double cx, double cy, AlignmentPose pose)
     {
-        var target = new Point(cx + 74, cy - 1 + pose.CopyPress * 1.8);
+        var target = new Point((cx - 71.5) - 0.77 * 6.0, (cy - 14.0) + 0.77 * 18.2 + pose.CopyPress * 1.4);
         var entry = EaseOutCubic(Clamp((pose.CycleTime - 6.08) / 0.24, 0, 1));
         var exit = Clamp((7.05 - pose.CycleTime) / 0.22, 0, 1);
         var alpha = Math.Min(entry, exit);
@@ -586,25 +709,24 @@ internal sealed class AlignmentGuideStage : FrameworkElement
 
         var lift = (1.0 - entry) * 14.0 + (1.0 - pose.CopyPress) * 4.5;
         var ringCenter = new Point(target.X, target.Y - lift);
-        var r = 8.5 - pose.CopyPress * 1.8;
+        var r = 8.0 - pose.CopyPress * 1.6;
 
         dc.PushOpacity(alpha);
         dc.DrawEllipse(
-            new SolidColorBrush(Color.FromArgb((byte)(255 * (0.18 + 0.22 * pose.CopyPress)), HpBlue.R, HpBlue.G, HpBlue.B)),
-            new Pen(new SolidColorBrush(Color.FromArgb(224, HpBlue.R, HpBlue.G, HpBlue.B)), 1.4),
+            new SolidColorBrush(Color.FromArgb((byte)(255 * (0.20 + 0.24 * pose.CopyPress)), HpBlue.R, HpBlue.G, HpBlue.B)),
+            new Pen(new SolidColorBrush(Color.FromArgb(235, HpBlue.R, HpBlue.G, HpBlue.B)), 1.5),
             ringCenter, r, r);
         dc.Pop();
     }
 
     private void DrawAlignmentSheet(DrawingContext dc, Point center, AlignmentPose pose)
     {
-        var w = Math.Max(4.0, 74.0 * pose.SheetScaleX);
-        var h = Math.Max(10.0, 52.0 * pose.SheetScaleY);
+        var w = Math.Max(4.0, 72.0 * pose.SheetScaleX);
+        var h = Math.Max(10.0, 50.0 * pose.SheetScaleY);
 
         dc.PushOpacity(pose.SheetAlpha);
         try
         {
-            // Dynamic height-coupled drop shadow
             if (pose.SheetLift > 0.02)
             {
                 var shadowOffY = 3.0 + pose.SheetLift * 14.0;
@@ -629,7 +751,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
 
                 if (w <= 12) return;
 
-                // Authentic HP DeskJet 4900 blue & black calibration pattern (11% paper bleed-through when face-down)
                 dc.PushOpacity(pose.SheetFaceDown ? 0.11 : 0.95);
                 var padX = w * 0.08;
                 var padY = h * 0.10;
@@ -641,7 +762,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                 var blueBrush = new SolidColorBrush(HpBlue);
                 var deepBlueBrush = new SolidColorBrush(HpBlueDeep);
 
-                // Left & right margin black registration blocks
                 for (var row = 0; row < 4; row++)
                 {
                     var ry = rect.Top + padY + row * (innerH / 3.7);
@@ -650,7 +770,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     dc.DrawRectangle(blackBrush, null, new Rect(rect.Right - padX - regW, ry, regW, rh));
                 }
 
-                // Top alternating HP Blue & Black header strip
                 var contentX = rect.Left + padX + regW + w * 0.045;
                 var contentW = innerW - (regW + w * 0.045) * 2;
                 var topBarY = rect.Top + padY;
@@ -662,7 +781,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     dc.DrawRectangle(i % 2 == 0 ? blueBrush : blackBrush, null, new Rect(bx, topBarY, bw, topBarH));
                 }
 
-                // Core calibration matrix (2 rows x 5 cols of HP Cyan/Blue + Jet Black alignment squares)
                 var rowY1 = topBarY + topBarH + innerH * 0.11;
                 var rowY2 = rowY1 + innerH * 0.25;
                 var blockH = Math.Max(2.4, innerH * 0.17);
@@ -686,7 +804,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
                     new Rect(contentX, footY, contentW * 0.62, Math.Max(1.3, innerH * 0.06)));
                 dc.Pop();
 
-                // Directional corner alignment arrow
                 var ax = rect.Right - padX - regW - 1;
                 var ay = rect.Bottom - padY;
                 var arrow = MakePolygon(new Point(ax, ay), new Point(ax - 4.5, ay), new Point(ax, ay - 4.5));
@@ -788,7 +905,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             dc.DrawText(dpiFt, new Point(rect.Right - 8 - dpiFt.Width, rect.Bottom - 19));
         }
 
-        // Gliding optical loupe ring
         var loupeX = marginX + cardW * 0.5 + loupePos * (cardW + gap);
         var loupeCenter = new Point(loupeX, cardY + 22);
         dc.DrawEllipse(
@@ -796,7 +912,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             new Pen(new SolidColorBrush(Color.FromArgb(235, accents[tier].R, accents[tier].G, accents[tier].B)), 1.8),
             loupeCenter, 15.5, 15.5);
 
-        // Top editorial label strip
         dc.DrawEllipse(new SolidColorBrush(accents[tier]), null, new Point(14, 15), 3, 3);
         var titleFt = MakeText(names[tier], 10, SemiBoldFace,
             new SolidColorBrush(isDark ? Color.FromArgb(235, 255, 255, 255) : InkBlack));
@@ -806,7 +921,6 @@ internal sealed class AlignmentGuideStage : FrameworkElement
             new SolidColorBrush(isDark ? Color.FromRgb(166, 181, 201) : Color.FromRgb(87, 97, 112)));
         dc.DrawText(kgrayFt, new Point(w - kgrayFt.Width - 10, 9.5));
 
-        // Bottom caption pill
         var noteFt = MakeText(notes[tier], 9.8, SemiBoldFace,
             new SolidColorBrush(isDark ? Color.FromArgb(210, 255, 255, 255) : Color.FromArgb(200, InkBlack.R, InkBlack.G, InkBlack.B)));
         var noteRect = new Rect((w - noteFt.Width - 18) / 2, h - 27, noteFt.Width + 18, 20);
@@ -884,7 +998,6 @@ public sealed class AlignmentGuideControl : Border
 
         var root = new StackPanel();
 
-        // Top Header Row
         var header = new Grid { Margin = new Thickness(0, 0, 0, 9) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -908,7 +1021,7 @@ public sealed class AlignmentGuideControl : Border
 
         titleText = new TextBlock
         {
-            Text = "HP 4900 校准与画质指南",
+            Text = "HP 4926 校准与画质指南",
             FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
@@ -953,11 +1066,9 @@ public sealed class AlignmentGuideControl : Border
 
         root.Children.Add(header);
 
-        // Stage Canvas
         stage.Margin = new Thickness(0, 0, 0, 8);
         root.Children.Add(stage);
 
-        // 3-Step Interactive Kinetic Progress Strip (click any step to jump!)
         var stepsGrid = new Grid { Margin = new Thickness(0, 0, 0, 7) };
         for (var i = 0; i < 3; i++)
         {
@@ -1064,8 +1175,8 @@ public sealed class AlignmentGuideControl : Border
         urgentBadge.Visibility = needed ? Visibility.Visible : Visibility.Collapsed;
         collapseBtn.Visibility = needed ? Visibility.Collapsed : Visibility.Visible;
         titleText.Text = needed
-            ? (string.IsNullOrWhiteSpace(title) ? "HP 4900 喷头光学对齐" : title)
-            : "HP 4900 校准与画质指南";
+            ? (string.IsNullOrWhiteSpace(title) ? "HP 4926 喷头光学对齐" : title)
+            : "HP 4926 校准与画质指南";
         BorderBrush = Frozen(needed
             ? Color.FromArgb(115, 250, 184, 82)
             : (isDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(24, 0, 0, 0)));
@@ -1129,10 +1240,10 @@ public sealed class AlignmentGuideControl : Border
         {
             stepLabels[0].Text = "取下校准页";
             stepLabels[1].Text = "正面朝下靠右前角";
-            stepLabels[2].Text = "按机身复印键";
+            stepLabels[2].Text = "按左侧复印键";
             subtitleText.Text = calibrationNeeded && !string.IsNullOrWhiteSpace(customSubtitle)
                 ? customSubtitle
-                : "点击步骤可定位 · 蓝黑校准块朝下贴紧玻璃右前角 ◢ 按复印键自动对齐";
+                : "点击步骤可定位 · 蓝黑校准块朝下贴紧右前角 ◢ 按左侧竖排复印键对齐";
         }
         else
         {
