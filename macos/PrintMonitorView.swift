@@ -8,7 +8,7 @@ struct PrintMonitorView: View {
     private static func queueHeight(_ rows: Int) -> CGFloat { CGFloat(min(rows, 3)) * queueRowHeight }
     static func size(for jobs: Int, showingCamera: Bool, showingMessage: Bool, showingGuide: Bool = false) -> CGSize {
         let queue = jobs > 1 ? queueHeight(jobs - 1) + 47 : 0
-        let guide: CGFloat = showingGuide ? 222 : 0
+        let guide: CGFloat = showingGuide ? 260 : 0
         return CGSize(width: width, height: (showingCamera ? cameraHeight : 28) + 259 + queue + guide + (showingMessage ? 26 : 0))
     }
     private static let beijingTime: DateFormatter = {

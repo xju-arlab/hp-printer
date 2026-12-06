@@ -195,12 +195,16 @@ def _start_monitor(source: Path):
 def _install(monitor_source):
     route = _authorize()
     _start_agent()
-    # Disable CUPS backend inter-job blocking so queued Job N+1 uploads immediately and
-    # pre-rasterizes on Pi 4B while Job N is physically printing.
-    uri = LOCAL_URL.replace("http://", "ipp://", 1) + "?waitjob=false&waitprinter=false"
+    base_uri = LOCAL_URL.replace("http://", "ipp://", 1)
+    # Generate the IPP Everywhere PPD against the clean base URI first, then attach
+    # waitjob=false&waitprinter=false so queued Job N+1 uploads and pre-rasterizes on Pi 4B
+    # while Job N is physically printing.
     _admin_lpadmin([
-        "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
+        "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", base_uri, "-m", "everywhere",
         "-o", "printer-error-policy=abort-job",
+    ])
+    _admin_lpadmin([
+        "-p", QUEUE_NAME, "-v", base_uri + "?waitjob=false&waitprinter=false",
     ])
     _start_monitor(monitor_source)
     return {"stage": "installed", "route": route}
