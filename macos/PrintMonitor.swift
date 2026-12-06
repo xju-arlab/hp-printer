@@ -261,6 +261,7 @@ struct MonitorTelemetry: Decodable {
 
     let online: Bool
     let stale: Bool
+    let state: String?
     let stateLabel: String
     let paperLabel: String
     let supplies: [Supply]
@@ -418,11 +419,23 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     }
 
     func updateJobs(_ current: [MonitorJob], paused: Bool = false) {
+        let now = Int(Date().timeIntervalSince1970)
+        let physicalProcessing = telemetry?.current == true && telemetry?.state == "processing"
         var byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
-        for job in current where !dismissed.contains(job.id) &&
-            (byID[job.id] != nil || job.id.created >= started || job.outstanding) {
+        // If remote /v1/my-jobs is active, replace any temporary local-CUPS shadow entries.
+        if current.contains(where: { $0.id.remote }) {
+            byID = byID.filter { $0.key.remote }
+        }
+        for rawJob in current where !dismissed.contains(rawJob.id) &&
+            (byID[rawJob.id] != nil || rawJob.id.created >= started || rawJob.outstanding) {
+            var job = rawJob
+            // Defensive guard: with ?waitjob=false on local CUPS, never falsely mark a local-only
+            // job Completed while the physical printer on pi4 is still printing.
+            if !job.id.remote && job.state == 9 && (physicalProcessing || (now - job.id.created) < 6) {
+                job = MonitorJob(id: job.id, name: job.name, state: 5, completed: 0, preRasterized: job.preRasterized)
+            }
             byID[job.id] = job.state == 7 && clearedFailedUploads.contains(job.id)
-                ? MonitorJob(id: job.id, name: job.name, state: 8, completed: job.completed)
+                ? MonitorJob(id: job.id, name: job.name, state: 8, completed: job.completed, preRasterized: job.preRasterized)
                 : job
         }
         let ordered = byID.values.sorted {
@@ -579,7 +592,8 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     }
 
     private func refreshTelemetry() {
-        guard telemetryTask == nil, Date().timeIntervalSince(lastTelemetryFetch) >= 12 else { return }
+        let interval: TimeInterval = jobs.contains(where: \.outstanding) ? 2.5 : 12
+        guard telemetryTask == nil, Date().timeIntervalSince(lastTelemetryFetch) >= interval else { return }
         lastTelemetryFetch = Date()
         telemetryTask = Task { [weak self] in
             let status = await MonitorTelemetry.read()

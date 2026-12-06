@@ -17,6 +17,7 @@ def test_extract_job_options_maps_quality_color_and_media():
         Attribute(0x44, b"print-color-mode", b"monochrome"),
         Attribute(0x44, b"media", b"iso_a4_210x297mm"),
         Attribute(0x21, b"copies", struct.pack("!i", 2)),
+        Attribute(0x23, b"finishings", struct.pack("!i", 3)),
     ]))
     opts = extract_job_options(msg)
     assert build_filter_option_string(opts) == (2, "PageSize=A4 ColorModel=KGray cupsPrintQuality=High")

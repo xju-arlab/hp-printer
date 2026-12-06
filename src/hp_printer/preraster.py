@@ -97,10 +97,16 @@ def extract_job_options(message: Message) -> dict[str, object]:
         else:
             opts["_unsupported"] = "media-col"
 
-    # Bail out to native CUPS if page-ranges or finishings require full CUPS IPP mapping.
-    for complex_attr in (b"page-ranges", b"finishings", b"finishings-col"):
+    # Bail out to native CUPS if page-ranges or real finishings (anything other than 3=none) are set.
+    for complex_attr in (b"page-ranges", b"finishings-col"):
         if message.values(complex_attr, 2):
             opts["_unsupported"] = complex_attr.decode("ascii")
+    finishings = message.values(b"finishings", 2)
+    if finishings:
+        for raw in finishings:
+            if len(raw) != 4 or struct.unpack("!i", raw)[0] != 3:
+                opts["_unsupported"] = "finishings"
+                break
 
     sides = first_str(b"sides")
     if sides and sides != "one-sided":
