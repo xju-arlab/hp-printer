@@ -4,6 +4,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace ICTHubPrinter.Setup;
@@ -14,6 +15,8 @@ public partial class PrintMonitorWindow : Window
 
     private readonly PrintMonitorController controller;
     private readonly DoubleAnimation spinAnimation;
+    private readonly DispatcherTimer paperAlertTimer;
+    private readonly DateTimeOffset paperAlertStart = DateTimeOffset.UtcNow;
     private bool spinning;
     private int? currentJobId;
     private bool allowClose;
@@ -46,6 +49,12 @@ public partial class PrintMonitorWindow : Window
             RepeatBehavior = RepeatBehavior.Forever,
         };
 
+        paperAlertTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(16),
+        };
+        paperAlertTimer.Tick += (_, _) => TickPaperAlertOverlay();
+
         GuideCard.DismissRequested += () => controller.DismissGuide();
         ApplyTheme();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
@@ -61,7 +70,11 @@ public partial class PrintMonitorWindow : Window
                 controller.ClosePanel();
             }
         };
-        Closed += (_, _) => SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        Closed += (_, _) =>
+        {
+            paperAlertTimer.Stop();
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        };
     }
 
     public void ShowWithoutStealingFocus()
@@ -189,13 +202,59 @@ public partial class PrintMonitorWindow : Window
             CameraImage.Source = state.CameraFrame;
             CameraFrameCard.Visibility = Visibility.Visible;
             CameraCompactRow.Visibility = Visibility.Collapsed;
+            var paperEmpty = state.Telemetry?.IsPaperEmpty == true;
+            PaperEmptyOverlay.Visibility = paperEmpty ? Visibility.Visible : Visibility.Collapsed;
+            if (paperEmpty)
+            {
+                if (!paperAlertTimer.IsEnabled)
+                {
+                    TickPaperAlertOverlay();
+                    paperAlertTimer.Start();
+                }
+            }
+            else if (paperAlertTimer.IsEnabled)
+            {
+                paperAlertTimer.Stop();
+            }
         }
         else
         {
             CameraFrameCard.Visibility = Visibility.Collapsed;
             CameraCompactRow.Visibility = Visibility.Visible;
             CameraStatusText.Text = state.CameraActive ? state.CameraStatus : "暂无画面";
+            PaperEmptyOverlay.Visibility = Visibility.Collapsed;
+            if (paperAlertTimer.IsEnabled) paperAlertTimer.Stop();
         }
+    }
+
+    private void TickPaperAlertOverlay()
+    {
+        const double cycle = 1.65;
+        var elapsed = (DateTimeOffset.UtcNow - paperAlertStart).TotalSeconds;
+        var raw = (elapsed % cycle) / cycle;
+        double pulse;
+        if (raw < 0.34)
+        {
+            var u = raw / 0.34;
+            pulse = 1.0 - Math.Pow(1.0 - u, 3);
+        }
+        else
+        {
+            var u = (raw - 0.34) / 0.66;
+            pulse = 0.5 * (1.0 + Math.Cos(u * Math.PI));
+        }
+
+        PaperAlertWash.Opacity = 0.11 + pulse * 0.20;
+        PaperAlertVignette.Opacity = 0.35 + pulse * 0.38;
+        PaperAlertBorder.Opacity = 0.45 + pulse * 0.50;
+        PaperAlertMedallion.Opacity = 0.88 + pulse * 0.12;
+        PaperAlertRing.Opacity = Math.Max(0, (1.0 - raw) * 0.65);
+        var ringScale = 0.94 + raw * 0.64;
+        PaperAlertRingScale.ScaleX = ringScale;
+        PaperAlertRingScale.ScaleY = ringScale;
+        var triScale = 1.0 + pulse * 0.08;
+        PaperAlertTriangleScale.ScaleX = triScale;
+        PaperAlertTriangleScale.ScaleY = triScale;
     }
 
     private void RenderTelemetry(MonitorTelemetrySnapshot? snapshot)

@@ -52,6 +52,7 @@ internal sealed record MonitorTelemetrySnapshot(
     bool Stale,
     string State,
     string StateLabel,
+    bool PaperEmpty,
     string PaperLabel,
     bool SuppliesApproximate,
     List<MonitorSupplyInfo> Supplies,
@@ -59,6 +60,7 @@ internal sealed record MonitorTelemetrySnapshot(
     DateTimeOffset CheckedAt)
 {
     public bool Current => Online && !Stale;
+    public bool IsPaperEmpty => Current && PaperEmpty;
     public List<MonitorSupplyInfo> Ink => Current
         ? Supplies
             .Where(s => s.Type == "ink-cartridge")
@@ -713,6 +715,7 @@ internal sealed class PrintMonitorController : IDisposable
                 Stale: Bool(root, "stale"),
                 State: Str(root, "state"),
                 StateLabel: Str(root, "stateLabel"),
+                PaperEmpty: Bool(root, "paperEmpty"),
                 PaperLabel: Str(root, "paperLabel"),
                 SuppliesApproximate: !root.TryGetProperty("suppliesApproximate", out var approx) || approx.ValueKind != JsonValueKind.False,
                 Supplies: supplies,

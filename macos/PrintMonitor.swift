@@ -263,6 +263,7 @@ struct MonitorTelemetry: Decodable {
     let stale: Bool
     let state: String?
     let stateLabel: String
+    let paperEmpty: Bool?
     let paperLabel: String
     let supplies: [Supply]
     let suppliesApproximate: Bool?
@@ -282,6 +283,7 @@ struct MonitorTelemetry: Decodable {
     }
 
     var current: Bool { online && !stale }
+    var isPaperEmpty: Bool { current && paperEmpty == true }
     var ink: [Supply] {
         guard current else { return [] }
         return supplies
