@@ -44,6 +44,7 @@ from .ipp import (
 from .ipp import (
     request as ipp_request,
 )
+from .preraster import PreRasterizer
 from .status import DEFAULT_DEVICE_URL, PrinterStatus
 
 log = logging.getLogger("uvicorn.error.hp_printer.gateway")
@@ -84,6 +85,8 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     concurrency = asyncio.Semaphore(4)
     printer_status = PrinterStatus(config.cups_url, config.device_url)
     camera_access = CameraAccess(config.cups_url)
+    preraster = PreRasterizer(state_dir / "HP_DeskJet_4900.ppd")
+    prerasterized_jobs: set[int] = set()
     warming_tasks: set[asyncio.Task] = set()
     last_printer_wake = 0.0
 
@@ -149,6 +152,108 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
     def me(req: Request):
         claims = identity(req)
         return {"authorized": True, "username": claims.get("preferred_username", ""), "emailVerified": True}
+
+    async def cups_queue_busy(client: httpx.AsyncClient) -> bool:
+        try:
+            probe = ipp_request(0x000B)
+            probe.replace(b"requested-attributes", 0x44, b"printer-state")
+            probe.groups[0].attributes.append(Attribute(0x44, b"", b"queued-job-count"))
+            reply = await client.post(config.cups_url, content=probe.encode(),
+                                      headers={"Content-Type": "application/ipp"}, timeout=2)
+            if reply.status_code != 200:
+                return False
+            parsed = parse(reply.content, allow_document=False)
+            state_vals = parsed.values(b"printer-state", 4)
+            queued_vals = parsed.values(b"queued-job-count", 4)
+            state = int.from_bytes(state_vals[0], "big") if state_vals and len(state_vals[0]) == 4 else 3
+            queued = int.from_bytes(queued_vals[0], "big") if queued_vals and len(queued_vals[0]) == 4 else 0
+            return state == 4 or queued > 0
+        except (httpx.HTTPError, IPPError):
+            return False
+
+    @app.get("/v1/my-jobs")
+    async def my_jobs(req: Request):
+        claims = await asyncio.to_thread(identity, req)
+        owner = owner_key(claims)
+        client = req.app.state.http
+        query = ipp_request(0x000A)
+        query.replace(b"requesting-user-name", 0x42, owner.encode())
+        query.replace(b"my-jobs", 0x22, b"\x01")
+        query.replace(b"which-jobs", 0x44, b"all")
+        attrs = [
+            b"job-id", b"job-name", b"job-state", b"job-originating-user-name",
+            b"time-at-creation", b"time-at-completed",
+        ]
+        query.replace(b"requested-attributes", 0x44, attrs[0])
+        query.groups[0].attributes.extend(Attribute(0x44, b"", item) for item in attrs[1:])
+        try:
+            reply = await client.post(config.cups_url, content=query.encode(),
+                                      headers={"Content-Type": "application/ipp"}, timeout=5)
+            if reply.status_code != 200:
+                raise HTTPException(502, "CUPS unavailable")
+            parsed = parse(reply.content, allow_document=False)
+        except (httpx.HTTPError, IPPError):
+            raise HTTPException(503, "CUPS unavailable") from None
+        jobs = []
+        for group in parsed.groups:
+            if group.tag != 2:
+                continue
+            item = Message(parsed.version, parsed.code, parsed.request_id, [group])
+            jid = item.job_id()
+            if not jid or not owners.owns(jid, owner):
+                continue
+            if item.values(b"job-originating-user-name") != [owner.encode()]:
+                continue
+            state_vals = item.values(b"job-state")
+            created_vals = item.values(b"time-at-creation")
+            completed_vals = item.values(b"time-at-completed")
+            name_vals = item.values(b"job-name")
+            jobs.append({
+                "id": jid,
+                "name": name_vals[0].decode("utf-8", errors="replace")[:120] if name_vals else "未命名文档",
+                "state": int.from_bytes(state_vals[0], "big") if state_vals and len(state_vals[0]) == 4 else 3,
+                "created": int.from_bytes(created_vals[0], "big") if created_vals and len(created_vals[0]) == 4 else 0,
+                "completed": int.from_bytes(completed_vals[0], "big") if completed_vals and len(completed_vals[0]) == 4 else 0,
+                "preRasterized": jid in prerasterized_jobs,
+            })
+        jobs.sort(key=lambda j: (j["created"], j["id"]))
+        return Response(
+            json.dumps({"jobs": jobs[-20:], "serverTime": int(time.time())}, ensure_ascii=False),
+            media_type="application/json",
+            headers=PRIVATE_FRAME,
+        )
+
+    @app.post("/v1/my-jobs/{job_id}/cancel")
+    async def cancel_my_job(job_id: int, req: Request):
+        claims = await asyncio.to_thread(identity, req)
+        owner = owner_key(claims)
+        if job_id <= 0 or not owners.owns(job_id, owner):
+            raise HTTPException(404, "Job not found")
+        import struct
+
+        client = req.app.state.http
+        ownership = ipp_request(0x0009)
+        ownership.replace(b"job-id", 0x21, struct.pack("!i", job_id))
+        ownership.replace(b"requesting-user-name", 0x42, owner.encode())
+        ownership.replace(b"requested-attributes", 0x44, b"job-originating-user-name")
+        try:
+            check = await client.post(config.cups_url, content=ownership.encode(),
+                                      headers={"Content-Type": "application/ipp"}, timeout=5)
+            current = parse(check.content, allow_document=False)
+            if check.status_code != 200 or current.code >= 0x0400 or current.values(b"job-originating-user-name") != [owner.encode()]:
+                raise HTTPException(404, "Job not found")
+            cancel = ipp_request(0x0008)
+            cancel.replace(b"job-id", 0x21, struct.pack("!i", job_id))
+            cancel.replace(b"requesting-user-name", 0x42, owner.encode())
+            reply = await client.post(config.cups_url, content=cancel.encode(),
+                                      headers={"Content-Type": "application/ipp"}, timeout=5)
+            cancelled = parse(reply.content, allow_document=False)
+            if reply.status_code != 200 or cancelled.code >= 0x0400:
+                return Response(json.dumps({"ok": False, "code": hex(cancelled.code)}),
+                                status_code=409, media_type="application/json", headers=PRIVATE_FRAME)
+        except (httpx.HTTPError, IPPError):
+            raise HTTPException(503, "CUPS unavailable") from None
+        return Response(json.dumps({"ok": True}), media_type="application/json", headers=PRIVATE_FRAME)
 
     @app.post(CAMPUS_PATH)
     async def campus_peer(req: Request):
@@ -374,6 +479,26 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
                 attributes = list(dict.fromkeys(attributes + [b"job-id", b"job-originating-user-name"]))
                 incoming.replace(b"requested-attributes", 0x44, attributes[0])
                 incoming.groups[0].attributes.extend(Attribute(0x44, b"", item) for item in attributes[1:])
+
+            # Async pre-rasterization: when another job is already printing, pre-compile queued PDFs
+            # on spare Pi 4B CPU cores into PCL3GUI2 (application/vnd.cups-raw) so the next job fires
+            # immediately with zero Ghostscript/hpcups delay once the current job exits the printer.
+            was_prerasterized = False
+            is_pdf_doc = (
+                incoming.document.startswith(b"%PDF-")
+                and (
+                    incoming.code == 0x0002
+                    or (incoming.code == 0x0006 and incoming.values(b"last-document", 1) == [b"\x01"])
+                )
+            )
+            if is_pdf_doc and preraster.available() and await cups_queue_busy(client):
+                opts = preraster.pop_job_options(job_id, incoming)
+                pcl = await preraster.render_pdf(incoming.document, opts, job_id=job_id or 0)
+                if pcl is not None:
+                    incoming.replace(b"document-format", 0x49, b"application/vnd.cups-raw")
+                    incoming.document = pcl
+                    was_prerasterized = True
+
             # A failed or ambiguous POST is never retried by this gateway.
             result = await client.post(
                 config.cups_url, content=incoming.encode(),
@@ -389,12 +514,20 @@ def create_app(config: GatewayConfig | None = None, *, verifier=None, transport=
             new_id = outgoing.job_id()
             if new_id:
                 owners.record(new_id, owner)
+                if incoming.code == 0x0005:
+                    preraster.remember_job(new_id, incoming)
+                if was_prerasterized:
+                    prerasterized_jobs.add(new_id)
                 if config.job_camera:
                     camera_access.created(new_id, owner, device, incoming.code == 0x0002)
                     camera_access.authorize_device(owner, device, expires)
                     if device:
                         warm_camera(client, time.monotonic())
                 log.info("accepted job=%s owner=%s", new_id, owner)
+        if outgoing.code < 0x0400 and incoming.code == 0x0006 and was_prerasterized and job_id:
+            prerasterized_jobs.add(job_id)
+            if len(prerasterized_jobs) > 256:
+                prerasterized_jobs.clear()
         if (config.job_camera and outgoing.code < 0x0400 and incoming.code == 0x0006
                 and incoming.values(b"last-document", 1) == [b"\x01"]):
             camera_access.document_sent(job_id, owner, device)

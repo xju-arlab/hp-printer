@@ -7,16 +7,32 @@ struct MonitorJob: Identifiable, Equatable {
     struct Key: Hashable {
         let number: Int
         let created: Int
+        let remote: Bool
+
+        init(number: Int, created: Int, remote: Bool = false) {
+            self.number = number
+            self.created = created
+            self.remote = remote
+        }
     }
 
     let id: Key
     let name: String
     let state: UInt32
     let completed: Int
+    let preRasterized: Bool
+
+    init(id: Key, name: String, state: UInt32, completed: Int, preRasterized: Bool = false) {
+        self.id = id
+        self.name = name
+        self.state = state
+        self.completed = completed
+        self.preRasterized = preRasterized
+    }
 
     var label: String {
         switch state {
-        case 3: return "排队中"
+        case 3: return preRasterized ? "已预渲染 · 排队中" : "排队中"
         case 4: return "等待处理"
         case 5: return "正在打印"
         case 6: return "已暂停"
@@ -61,26 +77,115 @@ struct MonitorJob: Identifiable, Equatable {
             .map { String(cString: $0) } ?? ""
     }
 
-    static func readQueue() -> Queue? {
+    private static let keyFile = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/ICTHubPrinter/monitor.key")
+    private static let remoteSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2.0
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
+
+    private struct RemoteJobsResponse: Decodable {
+        struct Item: Decodable {
+            let id: Int
+            let name: String
+            let state: UInt32
+            let created: Int
+            let completed: Int
+            let preRasterized: Bool?
+        }
+        let jobs: [Item]
+    }
+
+    private static func readMonitorKey() -> String? {
+        guard let raw = try? String(contentsOf: keyFile, encoding: .utf8) else { return nil }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.count == 43 ? key : nil
+    }
+
+    private static func readRemoteJobs() -> [MonitorJob]? {
+        guard let key = readMonitorKey(),
+              let url = URL(string: "http://127.0.0.1:18765/v1/my-jobs") else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
+        request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: [MonitorJob]?
+        remoteSession.dataTask(with: request) { data, response, _ in
+            defer { semaphore.signal() }
+            guard let data, (response as? HTTPURLResponse)?.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(RemoteJobsResponse.self, from: data) else { return }
+            result = decoded.jobs.compactMap { item in
+                guard item.id > 0, item.created > 0 else { return nil }
+                return MonitorJob(
+                    id: Key(number: item.id, created: item.created, remote: true),
+                    name: item.name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                    state: item.state,
+                    completed: item.completed,
+                    preRasterized: item.preRasterized == true
+                )
+            }
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 2.2)
+        return result
+    }
+
+    private static func cancelRemoteJob(_ id: Int) -> String? {
+        guard let key = readMonitorKey(),
+              let url = URL(string: "http://127.0.0.1:18765/v1/my-jobs/\(id)/cancel") else {
+            return "暂时无法连接打印后台"
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        request.httpMethod = "POST"
+        request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
+        let semaphore = DispatchSemaphore(value: 0)
+        var errorMessage: String? = "取消失败，请稍后重试"
+        remoteSession.dataTask(with: request) { _, response, _ in
+            defer { semaphore.signal() }
+            if let code = (response as? HTTPURLResponse)?.statusCode {
+                if code == 200 { errorMessage = nil }
+                else if code == 404 || code == 409 { errorMessage = "这项任务已结束" }
+            }
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 4.5)
+        return errorMessage
+    }
+
+    static func readQueue(preferRemote: Bool = false) -> Queue? {
         var pointer: UnsafeMutablePointer<cups_job_t>?
         let count = cupsGetJobs(&pointer, queueName, 1, CUPS_WHICHJOBS_ALL)
-        guard count >= 0, cupsLastError().rawValue < 0x0400 else { return nil }
-        guard let pointer else { return Queue(jobs: [], pause: nil) }
-        defer { cupsFreeJobs(count, pointer) }
-        let jobs: [MonitorJob] = UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
-            guard job.id > 0, job.creation_time > 0 else { return nil }
-            let name = job.title.map { String(cString: $0) } ?? "未命名文档"
-            return MonitorJob(id: Key(number: Int(job.id), created: Int(job.creation_time)),
-                              name: name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                              state: job.state.rawValue, completed: Int(job.completed_time))
+        guard count >= 0, cupsLastError().rawValue < 0x0400 else {
+            return preferRemote ? readRemoteJobs().map { Queue(jobs: $0, pause: nil) } : nil
         }
-        let pause = jobs.contains(where: \.outstanding) ? pauseTime().map {
-            Queue.Pause(since: $0, pending: jobs.filter { $0.state == 3 || $0.state == 6 }.map(\.id))
+        var localJobs: [MonitorJob] = []
+        if let pointer {
+            defer { cupsFreeJobs(count, pointer) }
+            localJobs = UnsafeBufferPointer(start: pointer, count: Int(count)).compactMap { job in
+                guard job.id > 0, job.creation_time > 0 else { return nil }
+                let name = job.title.map { String(cString: $0) } ?? "未命名文档"
+                return MonitorJob(id: Key(number: Int(job.id), created: Int(job.creation_time), remote: false),
+                                  name: name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                                  state: job.state.rawValue, completed: Int(job.completed_time))
+            }
+        }
+        let pause = localJobs.contains(where: \.outstanding) ? pauseTime().map {
+            Queue.Pause(since: $0, pending: localJobs.filter { $0.state == 3 || $0.state == 6 }.map(\.id))
         } : nil
-        return Queue(jobs: jobs, pause: pause)
+        if pause != nil {
+            return Queue(jobs: localJobs, pause: pause)
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        let recentLocal = localJobs.contains { $0.outstanding || (now - $0.id.created) <= 45 }
+        if (preferRemote || recentLocal), let remoteJobs = readRemoteJobs() {
+            return Queue(jobs: remoteJobs, pause: nil)
+        }
+        return Queue(jobs: localJobs, pause: nil)
     }
 
     static func cancel(_ key: Key) -> String? {
+        if key.remote {
+            return cancelRemoteJob(key.number)
+        }
         guard let queue = readQueue() else { return "暂时无法读取打印队列" }
         guard let job = queue.jobs.first(where: { $0.id == key }), job.outstanding else {
             return "这项任务已结束"
@@ -248,7 +353,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         if line == "print" {
-                            await MainActor.run { self?.poll() }
+                            await MainActor.run { self?.poll(forceRemote: true) }
                         }
                     }
                 } catch {
@@ -259,7 +364,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         }
     }
 
-    private func poll() {
+    private func poll(forceRemote: Bool = false) {
         applyAppearance()
         if !jobs.isEmpty { refreshTelemetry() }
         guard !readingJobs else {
@@ -269,9 +374,10 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         readingJobs = true
         pollQueued = false
         let checked = checkedPause
+        let preferRemote = forceRemote || !jobs.isEmpty
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                let queue = MonitorJob.readQueue()
+                let queue = MonitorJob.readQueue(preferRemote: preferRemote)
                 let failed = queue.flatMap { $0.pause != checked ? MonitorJob.failedUpload(in: $0) : nil }
                 return (queue, failed)
             }.value

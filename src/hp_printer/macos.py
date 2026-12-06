@@ -195,7 +195,9 @@ def _start_monitor(source: Path):
 def _install(monitor_source):
     route = _authorize()
     _start_agent()
-    uri = LOCAL_URL.replace("http://", "ipp://", 1)
+    # Disable CUPS backend inter-job blocking so queued Job N+1 uploads immediately and
+    # pre-rasterizes on Pi 4B while Job N is physically printing.
+    uri = LOCAL_URL.replace("http://", "ipp://", 1) + "?waitjob=false&waitprinter=false"
     _admin_lpadmin([
         "-p", QUEUE_NAME, "-D", PRINTER_NAME, "-E", "-v", uri, "-m", "everywhere",
         "-o", "printer-error-policy=abort-job",

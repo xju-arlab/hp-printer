@@ -81,6 +81,11 @@ if [[ -f "$ppd_file" && -f "$release/scripts/tune-hpcups-ppd.py" ]] && grep -q '
   fi
 fi
 
+# 4c. Keep a non-root readable PPD copy for parallel gateway PDF -> PCL3GUI2 pre-rasterization.
+if [[ -f "$ppd_file" && -d /var/lib/hp-printer ]] && id hp-printer >/dev/null 2>&1; then
+  install -m 0644 -o root -g hp-printer "$ppd_file" "/var/lib/hp-printer/${PRINTER_QUEUE}.ppd"
+fi
+
 # 5. Install and enable non-intrusive recovery watchdog timer (and record cartridge baseline).
 install -m 0644 "$release"/deploy/hp-printer-watchdog.{service,timer} /etc/systemd/system/
 if [[ -f "$release/scripts/recover-usb-printer.sh" && -n "${PRINTER_ADMIN_PIN:-}" ]]; then

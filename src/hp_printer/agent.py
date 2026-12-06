@@ -239,6 +239,18 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                     await probe_lan(client)
             await asyncio.sleep(35)
 
+    async def keep_token_fresh():
+        # Proactively refresh expiring OAuth tokens in the background so Cmd+P after idle/sleep
+        # never stalls for 3-5 seconds waiting on an auth.icthub.top token exchange.
+        await asyncio.sleep(5)
+        while True:
+            if not status["loginRequired"]:
+                try:
+                    await credentials.access_token()
+                except AuthError:
+                    pass
+            await asyncio.sleep(50)
+
     async def probe_lan(client):
         candidates = [asyncio.create_task(check_lan(client, 0.65))]
         if campus.http is not None:
@@ -297,10 +309,11 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
             app.state.http = client
             enrollment = asyncio.create_task(campus.run(client, credentials.access_token)) if campus else None
             warmer = asyncio.create_task(keep_lan_warm(client)) if campus else None
+            token_keeper = asyncio.create_task(keep_token_fresh()) if job_camera else None
             try:
                 yield
             finally:
-                for bg in (warmer, enrollment):
+                for bg in (token_keeper, warmer, enrollment):
                     if bg is not None:
                         bg.cancel()
                         with suppress(asyncio.CancelledError):
@@ -333,6 +346,36 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
 
     def monitor_authorized(req):
         return bool(camera_key) and secrets.compare_digest(camera_key, monitor_key(req.headers))
+
+    @app.get("/v1/my-jobs")
+    async def my_jobs(req: Request):
+        if not monitor_authorized(req):
+            return Response(status_code=403, headers=PRIVATE_FRAME)
+        try:
+            token = await credentials.access_token()
+            _, reply = await gateway_request(
+                req.app.state.http, "GET", "/v1/my-jobs", timeout=4,
+                headers={"Authorization": "Bearer " + token},
+            )
+        except (httpx.HTTPError, AuthError):
+            return Response(status_code=503, headers=PRIVATE_FRAME)
+        return Response(reply.content, status_code=reply.status_code,
+                        media_type="application/json", headers=PRIVATE_FRAME)
+
+    @app.post("/v1/my-jobs/{job_id}/cancel")
+    async def cancel_my_job(job_id: int, req: Request):
+        if not monitor_authorized(req):
+            return Response(status_code=403, headers=PRIVATE_FRAME)
+        try:
+            token = await credentials.access_token()
+            _, reply = await gateway_request(
+                req.app.state.http, "POST", f"/v1/my-jobs/{job_id}/cancel", timeout=5,
+                headers={"Authorization": "Bearer " + token},
+            )
+        except (httpx.HTTPError, AuthError):
+            return Response(status_code=503, headers=PRIVATE_FRAME)
+        return Response(reply.content, status_code=reply.status_code,
+                        media_type="application/json", headers=PRIVATE_FRAME)
 
     @app.get(CAMERA_FRAME_PATH)
     async def job_frame(req: Request):
