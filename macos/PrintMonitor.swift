@@ -447,9 +447,12 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         let priorJob = job
         queuePaused = paused
         jobs = ordered
+        if let currentSelected = selected, !ordered.contains(where: { $0.id == currentSelected }) {
+            selected = nil
+        }
         resizePanel()
-        if selected == nil, let nextJob {
-            focus(nextJob)
+        if selected == nil, let target = nextJob ?? ordered.last {
+            focus(target)
             return
         }
         guard let job else { return }

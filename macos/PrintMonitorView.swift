@@ -51,7 +51,7 @@ struct PrintMonitorView: View {
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            if let job = controller.job { taskCard(job) }
+            if let job = controller.job ?? controller.jobs.last { taskCard(job) }
             if controller.queuePaused && controller.job?.outstanding == true {
                 queueRecovery
             } else if let frame = camera.frame {
