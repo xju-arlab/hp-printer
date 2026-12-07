@@ -1,82 +1,101 @@
 # 02 架构与封装边界
 
-[返回主计划](README.md) · [队列与 API](03-queue-and-api.md)
+[返回主计划](README.md) · [队列与 API](03-queue-and-api.md) · [交接说明](HANDOFF.md)
 
-## 1. 本地优先拓扑
+> 2026-12-07 按 v1.0.3 代码重写。RC 时期的设想（ipp-usb + IPP Everywhere 队列、SQLite 投影/对账/审计服务、`services/`/`adapters/` 目录）没有按原样实现，可在 git 历史中查到原文。
+
+## 1. 当前拓扑
 
 ```mermaid
 flowchart LR
-  W[Windows 应用 / 内置 IPP Class Driver] -->|IPP / IPPS| C[CUPS 权威队列]
-  A[hp-printer CLI] -->|本机 API / LAN HTTPS| S[hp-printer 管理服务]
-  L[后续 LabOS 服务端] -.->|受限 API| S
-  S -->|本地 libcups / IPP| C
-  C --> F[已有驱动 / 过滤器 / USB backend]
-  F -->|USB| HP[HP DeskJet 4900]
-  C -->|查询 / 订阅后重新查询| R[任务同步器]
-  R --> DB[(SQLite 投影与审计)]
-  S --> DB
+  subgraph Client[Windows / macOS 电脑]
+    APP[应用 Ctrl+P / ⌘P] --> Q[系统打印队列<br/>IPP 指向本机]
+    Q --> AG[打印代理 127.0.0.1:18765<br/>令牌 / 路由 / 事件]
+    AG --> MON[悬浮打印监看<br/>WPF / SwiftUI]
+    AG -.->|仅 macOS| RELAY[WireGuard 校园中继<br/>进程内 netstack]
+  end
+  AG -->|HTTPS 直连| NG[nginx 192.168.5.200:8875<br/>专用 CA]
+  RELAY -->|WireGuard| NG
+  AG -->|公网| CF[hp.icthub.top<br/>Cloudflare Tunnel HTTP/2]
+  AG -.->|OIDC + PKCE| AK[Authentik auth.icthub.top]
+  subgraph Pi[树莓派 pi4]
+    NG --> GW[网关 127.0.0.1:8765<br/>FastAPI]
+    CF --> GW
+    GW -->|JWKS| AK
+    GW --> DB[(jobs.db<br/>作业归属)]
+    GW --> PR[预光栅化<br/>pdftopdf→gstoraster→hpcups]
+    GW -->|IPP| CUPS[CUPS 队列 HP_DeskJet_4900<br/>hpcups PPD]
+    GW --> CAM[摄像头服务 127.0.0.1:8766<br/>µStreamer 8767 按需]
+    GW -.->|campus 登记| CP[campus_peer<br/>WireGuard 地址池]
+    WD[watchdog / cleanup timer] -.-> CUPS
+  end
+  CUPS -->|socket 9100| HP[HP DeskJet 4900<br/>192.168.5.250]
+  GW -.->|状态: IPP 631 / CDM HTTPS<br/>回退: USB ipp-usb :60000| HP
+  WD -.->|CDM 恢复 / 校准| HP
 ```
 
-现有具体路径为 `HP_DeskJet_4900 → ipp://localhost:60000/ipp/print → ipp-usb → USB`。CUPS 报告队列使用 `Printer - IPP Everywhere`；这是已存在的配置，不是本项目重新创建的队列。Windows 使用操作系统内置 Microsoft IPP Class Driver，不要求用户另外安装 HP 厂商包；树莓派端的 CUPS/ipp-usb 负责服务队列、转换可处理格式并连接 USB 打印机。后续不因型号名称就重建现有队列。[OpenPrinting CUPS](https://openprinting.github.io/cups/)
+打印数据路径：应用 → 系统队列 → 本机打印代理 → Pi 网关 → CUPS → `socket://192.168.5.250:9100` → 打印机。代理优先使用 `https://192.168.5.200:8875`，只信任安装包内置的 `printer-lan-ca.pem`。macOS 直连不可达时，会通过内置 WireGuard 中继访问同一地址；再不行才改走 `https://hp.icthub.top`。两条路径汇入同一个网关和作业账本。已发出的请求如果结果不确定，不会自动换路重发。
+
+CUPS 队列由 `scripts/install-pi-printer.sh` 幂等配置：socket 后端，hpcups `hp-deskjet_4900_series` 驱动；`scripts/tune-hpcups-ppd.py` 把画质调整为 Draft/Normal/High（300/600/1200 dpi），默认彩色 `RGB`，`print-color-mode=monochrome` 走 `KGray`。光栅化和半色调都在 Pi 上完成，打印机只接收 PCL3GUI2。打印机仍连着 USB，ipp-usb 只作为状态读取的回退和恢复脚本的探测目标，不再承载打印数据。
+
+旧版客户端会对 Pi WLAN `192.168.5.87:631` 做 CUPS 直连（`config.py` 中的 `LAN_URL`）。v1.0.x 的 Windows/macOS 代理都以 `job_camera=True` 运行，只有历史上固定到该路由的作业还会走这条路。
 
 ## 2. 单一排队权威
 
-Windows 原生打印不经过 FastAPI。CLI 通过 API 使用同一套 SubmissionService/ControlService，不能另建直接输出 USB 的执行器。因此所有任务最终进入同一个 CUPS 队列，应用不直接访问打印机、不读取/搬动 CUPS spool 文件。
+CUPS 仍是唯一的排队和输出权威。网关不自建调度器，也不读写 CUPS spool；所有客户端作业都以 IPP 请求提交到同一个队列。与 RC 设想不同，Windows 原生打印现在也经过 FastAPI 网关，由网关统一校验身份。
 
-Windows 本机在网络中断时可能暂存未送达任务；只有 CUPS 接收的任务才进入树莓派统一队列。CLI/API 明确说明树莓派的可见范围，不能把服务端查不到任务说成客户端没有待打印文件。
+网关职责（`src/hp_printer/gateway.py`）：
 
-API 中 `print_job` 是 CUPS 作业的本地投影，额外保存来源、幂等键、操作审计和同步时间。工作进程失败时，已进入 CUPS 的原生任务仍可继续打印；CUPS 不可用时管理服务返回降级状态，不返回虚假“空队列”。
+- 校验 Authentik JWT（JWKS 缓存，后台定期刷新），把 `requesting-user-name` 改写为账号标识。客户端自报的用户名不可信。
+- 在 `jobs.db`（SQLite WAL）记录作业 ID → 账号的归属；取消、查询等作业操作会同时核对账本和 CUPS 的 `job-originating-user-name`。
+- 同时最多处理 4 个请求，超出返回 503（“未提交”）。单份文档 50 MB，超出时返回 IPP 错误。
+- 预光栅化（`preraster.py`）：只在 CUPS 正忙时，把新到的 PDF 用与 CUPS 相同的滤镜链预先转成 PCL3GUI2，并以 `application/vnd.cups-raw` 提交。上一份打印完即可直接送纸。失败或超时则原样交给 CUPS。
+- 上传开始即唤醒打印机、预热摄像头；按设备签发短时观看授权，供 `/v1/print-camera/frame|batch` 使用。
+- `/v1/status` 公开状态（CUPS + 打印机 IPP + CDM 精确墨量/校准），`/v1/me`、`/v1/my-jobs`、`/v1/my-jobs/{id}/cancel` 需要登录。
+
+本机代理（`agent.py`）只做转发：负责令牌续期、选择内网或公网路由、把作业固定到提交时的路由、向监看推送 `/v1/print-events`，并转发状态、作业和摄像头请求。客户端断网时，未送达的任务仍留在本机系统队列；服务端查不到并不代表客户端没有待打印文件。
 
 ## 3. 组件职责
 
-| 组件 | 责任 | 不承担 |
-|---|---|---|
-| CUPS | spool 持久化、队列、驱动转换、USB 输出、原生协议 | LabOS 身份/项目业务 |
-| `CupsAdapter` | 只暴露允许的队列/作业操作，归一化属性与异常 | 任意命令执行、动态改驱动 |
-| `InventoryService` | 设备身份、队列 UUID、能力与状态采样 | 自动发现就自动接管所有打印机 |
-| `JobReconciler` | 全量/增量对账、导入 Windows 任务、恢复状态 | 根据旧 DB 状态重放打印 |
-| `SubmissionService` | PDF 验证、上传临时文件、幂等提交映射 | 重复创建不确定作业 |
-| `ControlService` | 管理员操作、权限、乐观前置条件、审计 | 默认为所有成员提供管理员权力 |
-| `DiagnosticsService` | 有限诊断与脱敏报告 | 读取文档内容、导出完整网络/系统秘密 |
-| CLI / API client | 文件流提交、登录、查询/控制、诊断、人类/JSON 输出 | 直接操作 USB、另建 SQLite 权威数据或默认绕过服务 |
+| 组件 | 位置 / 单元 | 责任 | 不承担 |
+|---|---|---|---|
+| CUPS + hpcups | Pi 系统服务；`install-pi-printer.sh` 配置 | spool、排队、PDF→PCL3GUI2、socket 9100 输出 | 账号与准入 |
+| 打印网关 | `gateway.py`；`hp-printer.service`，127.0.0.1:8765 | JWT 校验、作业归属、预光栅化、唤醒、状态/作业/摄像头 API | 直接写打印机、调度 |
+| 预光栅化 | `preraster.py`（网关进程内） | 队列忙时并行生成 PCL，读 `/var/lib/hp-printer/HP_DeskJet_4900.ppd` | 队列空闲时的转换（交给 CUPS） |
+| 状态 | `status.py` | 合并 CUPS、打印机 IPP、CDM 墨量和校准；回退到单一 USB 通道时，上传期间让出设备侧读取 | 把“完成”当作已出纸 |
+| LAN HTTPS 入口 | `deploy/hp-printer-lan.nginx.conf`；`hp-printer-lan.service` | 192.168.5.200:8875 TLS 终止，50 MB 上限，转发 8765 | 鉴权（由网关负责） |
+| 公网入口 | cloudflared + `deploy/cloudflared-http2.conf` | `hp.icthub.top` → 8765，HTTP/2 传输 | — |
+| 摄像头 | `camera.py`、`camera_access.py`；`hp-printer-camera.service` | 127.0.0.1:8766，按需拉起 µStreamer，缓存最近帧，按授权分发 | 无授权的画面访问 |
+| 校园登记 | `campus_peer.py`；`hp-printer-campus.service`；`install-campus-pi.sh` | 经认证登记设备 WireGuard 公钥，分配 192.168.99.128/25 地址，只放行到 8875 | 通用 VPN |
+| 维护 | `recover-usb-printer.sh`、`auto-align-cartridge.py`、`prune-pi-releases.py`；watchdog/cleanup timer | 卡住时 CDM 软重启、换墨盒后自动校准、清理旧 release 和 CUPS 历史 | 关闭打印机休眠 |
+| 本机打印代理 | `agent.py`；Windows `windows.py`，macOS `macos.py`（PyInstaller） | 127.0.0.1:18765 IPP 端点、令牌（DPAPI / 钥匙串）、路由、事件 | 自建队列 |
+| macOS 校园中继 | `macos/campus-relay`（Go，wireguard-go netstack） | 只为 192.168.5.200:8875 提供 TLS CONNECT 隧道，不改系统路由 | 其他目标 |
+| Windows 客户端 | `windows/ICTHubPrinter.Setup`（WPF） | 安装/注册/登录、`Add-Printer` IPP 队列、悬浮监看（任务、墨量、直播、取消、校准指引） | — |
+| macOS 客户端 | `macos/*.swift`（SwiftUI） | 添加 CUPS 队列（`lpadmin`）、状态与最近任务、打印监看（同上） | — |
+| CLI | `cli.py`：`serve`、`camera`、`doctor` | 启动服务、只读诊断 | 文件打印与队列管理（未实现） |
 
-## 4. 运行与工程方案
+## 4. 运行与工程
 
-采用 Python + uv 单包工程，建议 Typer、HTTPX、FastAPI、Pydantic、libcups/pycups、SQLite。基线为 Ubuntu 24.04.4 arm64、Python 3.12.3、CUPS 2.4.7；尚未安装 python3-cups。pycups 声明为服务端依赖，通过 uv 在独立 .venv 中安装；系统 libcups 及编译工具单独预检，不依赖系统 python3-cups 自动出现在虚拟环境中。libcups 调用放受控线程/工作进程，设超时；不可中断的库调用需进程隔离，避免长期占满 HTTP 工作线程。
-
-systemd 运行受限 `hp-printer` 用户；CUPS 由系统维护。修改 CUPS 的高权限动作通过限定的操作策略/本地接口授权，不提供万能 sudo shell。初期同一服务包含 API 与单实例同步 worker；需要拆进程时使用数据库 lease 确保只一个同步器。
-
-SQLite WAL 适合单 Pi 小规模元数据；不承担文档 spool。历史无限增长、SD 卡写入与磁盘余量纳入运维。无 Redis/MinIO/消息队列前置依赖。
-
-建议后续目录如下，当前仅 README/docs 已创建：
+- Python 3.12 + uv 单包（`src/hp_printer/`），依赖只有 FastAPI、HTTPX、PyJWT、Typer、Uvicorn。IPP 编解码自己实现（`ipp.py`），不依赖 pycups/libcups 绑定。
+- Pi 部署：`install-pi.sh` 把已提交的版本解包到 `/opt/hp-printer/releases/<commit>`，执行 `uv sync --locked`，切换 `current` 软链接并重启网关。健康检查失败时回退上一版本，成功后再执行 cleanup 和 printer 两个子脚本。开发机一键部署用 `scripts/deploy-pi.sh`。
+- 客户端构建：`scripts/build-windows.ps1`（PyInstaller 后台 + `dotnet publish` 自包含 WPF）、`scripts/build-macos.sh`（Go 中继 + PyInstaller 后台 + Swift 应用 → DMG）。CI 中 `checks.yml` 跑 ruff/pytest/build；`release.yml` 在 `v*` 标签上构建两端安装包，生成草稿 Release。
 
 ```text
 hp-printer/
-  pyproject.toml            包元数据、依赖、CLI 入口、构建和检查配置
-  uv.lock                   已验证的依赖锁文件
-  .python-version           Python 3.12 基线
-  src/hp_printer/
-    cli/                    Typer 命令与输出
-    client/                 HTTP 客户端、CLI 凭据/请求记录
-    api/                    FastAPI 路由和认证
-    services/               提交、控制、对账、诊断
-    adapters/               CUPS 适配器
-    persistence/            SQLite 模型与迁移
-    config.py               配置和环境校验
-  contracts/                OpenAPI、状态/事件 Schema
-  scripts/pi/               inspect / install / doctor / backup / uninstall
-  scripts/windows/          Add / Test / Remove-LabPrinter.ps1
-  deploy/                   systemd、配置模板、受限 CUPS policy
-  tests/                    adapter、契约、故障注入
-  docs/                     计划、设备基线、实测记录
+  pyproject.toml / uv.lock      包元数据与锁文件
+  config.example.toml           Pi 网关配置模板
+  src/hp_printer/               网关、代理、状态、摄像头、校园登记、客户端后台
+  windows/ICTHubPrinter.Setup/  C# WPF 安装器与悬浮监看
+  macos/                        SwiftUI 应用、打印监看、campus-relay（Go）
+  deploy/                       systemd 单元、nginx、cloudflared drop-in、env 模板
+  scripts/                      Pi 安装/部署/维护、客户端构建
+  tests/                        pytest
+  docs/                         计划、进度、实测记录
 ```
-
-不创建 frontend/ 或 backend/ 嵌套工程，不引入 React、Node 或 pnpm。通过 `[project.scripts]` 提供 `hp-printer` 命令，开发使用 `uv run`；具体命令、依赖拆分和 systemd 运行方式见 [CLI 与 uv 工程](08-cli-and-uv.md)。
 
 ## 5. 权限与地址边界
 
-LAN 只开放明确需要的打印协议地址，CUPS 管理/配置入口限管理员来源并鉴权；控制服务与原生打印可以有不同端口/证书策略。局域网不是用户身份认证。
-
-`requesting-user-name` 和作业标题属于客户端自报数据。默认原生队列可采用受限 LAN 设备准入，但管理员跨用户控制要认证；不以该字符串实现财务配额、本人文件下载或可信成员统计。强身份打印若成为需求，先做 Windows/CUPS 认证可用性试验，再选 Kerberos/认证 IPP 等方案。
-
-CLI 登录使用管理 API 的认证机制，Windows 原生 IPP 仍采用已确认的 LAN 直接打印策略；CLI 凭据不转作打印机驱动凭据。后续 LabOS 的 OIDC 身份由其服务端处理，不给 IPP 端点加网页登录跳转。
+- 网关只监听 loopback（`GatewayConfig.load` 强制 `127.0.0.1`），对外只经过 nginx（有线口 8875）和 Cloudflare Tunnel 两个入口，两者都要求 Bearer 令牌。CUPS 管理页面、ipp-usb 端口和摄像头 8766/8767 不对外开放。
+- 打印准入来自 Authentik：已激活且邮箱已验证的账号自动获得 `hp-printer-users` 声明。网关根据令牌确定账号，不信任客户端自报的用户名，跨账号的作业查询和取消一律返回“未找到”。
+- 校园对等端只能访问 `192.168.5.200:8875`（UFW 规则），登记接口需要已登录账号。
+- 打印机管理员 PIN 只存放在 Pi 的 `/etc/hp-printer/printer-recovery.env`（root 600），供 CDM 恢复和校准使用，不进入仓库或日志。
