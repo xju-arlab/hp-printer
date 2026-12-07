@@ -70,13 +70,14 @@ def _authorize(allow_browser=True):
     try:
         tokens = load_tokens()
         TokenVerifier().verify(tokens.get("access_token", ""))
-    except (OSError, ValueError, KeyError):
-        tokens = None
+    # AuthError subclasses ValueError, so it must be handled first or refresh never runs.
     except AuthError:
         try:
             tokens = refresh_tokens(tokens)
         except (AuthError, OSError, httpx.HTTPError):
             tokens = None
+    except (OSError, ValueError, KeyError):
+        tokens = None
     if tokens is None:
         if not allow_browser:
             raise AuthError("请先登录实验室账号。")

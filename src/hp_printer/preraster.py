@@ -10,10 +10,13 @@ CPU cores right when the queued PDF arrives, producing ready-to-stream PCL3GUI2 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import struct
+import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -112,12 +115,13 @@ def extract_job_options(message: Message) -> dict[str, object]:
     if sides and sides != "one-sided":
         opts["_unsupported"] = f"sides={sides}"
 
+    # The pipeline renders one copy. The job is then submitted as raw, and the CUPS backend
+    # resends the whole file once per copy. That gives collated copies only.
     copies = first_int(b"copies")
-    if copies is not None:
-        if 1 <= copies <= 50:
-            opts["copies"] = copies
-        else:
-            opts["_unsupported"] = f"copies={copies}"
+    if copies is not None and not 1 <= copies <= 50:
+        opts["_unsupported"] = f"copies={copies}"
+    elif (copies or 1) > 1 and first_str(b"multiple-document-handling") == "separate-documents-uncollated-copies":
+        opts["_unsupported"] = "uncollated-copies"
 
     orient = first_int(b"orientation-requested")
     if orient in ORIENTATION_TO_PPD:
@@ -137,11 +141,10 @@ def extract_job_options(message: Message) -> dict[str, object]:
     return opts
 
 
-def build_filter_option_string(opts: dict[str, object]) -> tuple[int, str] | None:
-    """Return (copies, cups_options_string), or None if job should fall back to native CUPS."""
+def build_filter_option_string(opts: dict[str, object]) -> str | None:
+    """Return the CUPS options string, or None if the job should fall back to native CUPS."""
     if opts.get("_unsupported"):
         return None
-    copies = int(opts.get("copies", 1)) if isinstance(opts.get("copies"), int) else 1
     parts = [
         f"PageSize={opts.get('PageSize', 'A4')}",
         f"ColorModel={opts.get('ColorModel', 'RGB')}",
@@ -151,7 +154,7 @@ def build_filter_option_string(opts: dict[str, object]) -> tuple[int, str] | Non
         val = opts.get(key)
         if isinstance(val, str) and val:
             parts.append(f"{key}={val}")
-    return copies, " ".join(parts)
+    return " ".join(parts)
 
 
 class PreRasterizer:
@@ -184,10 +187,9 @@ class PreRasterizer:
         """Render PDF bytes to PCL3GUI2 bytes, returning None on any unsupported case or error."""
         if not self.available() or not pdf_bytes.startswith(b"%PDF-"):
             return None
-        built = build_filter_option_string(opts)
-        if built is None:
+        opt_str = build_filter_option_string(opts)
+        if opt_str is None:
             return None
-        copies, opt_str = built
 
         async with self._sem:
             started = time.perf_counter()
@@ -205,57 +207,66 @@ class PreRasterizer:
                     "FINAL_CONTENT_TYPE": "printer/HP_DeskJet_4900",
                 }
                 job_str = str(job_id or 1)
-                copies_str = str(copies)
+                timeout = PRERASTER_TIMEOUT_SECONDS
 
                 def _run_pipeline() -> bytes | None:
-                    import subprocess
+                    # The thread owns the deadline: an asyncio timeout cannot stop a worker
+                    # thread, so Ghostscript would keep running after its semaphore slot is freed.
+                    lock = threading.Lock()
+                    expired = threading.Event()
+                    procs: list[subprocess.Popen] = []
 
-                    p0 = subprocess.Popen(
-                        [str(FILTER_DIR / "pdftopdf"), job_str, "hp-printer", "job", copies_str, opt_str, tmp_path],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        env=env,
-                    )
-                    p1 = subprocess.Popen(
-                        [str(FILTER_DIR / "gstoraster"), job_str, "hp-printer", "job", "1", opt_str],
-                        stdin=p0.stdout,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        env=env,
-                    )
-                    assert p0.stdout is not None
-                    p0.stdout.close()
-                    p2 = subprocess.Popen(
-                        [str(FILTER_DIR / "hpcups"), job_str, "hp-printer", "job", "1", opt_str],
-                        stdin=p1.stdout,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        env=env,
-                    )
-                    assert p1.stdout is not None
-                    p1.stdout.close()
-                    assert p2.stdout is not None
+                    def kill_all():
+                        with lock:
+                            for proc in procs:
+                                with contextlib.suppress(OSError):
+                                    proc.kill()
+
+                    def on_deadline():
+                        expired.set()
+                        kill_all()
+
+                    def spawn(name, stdin, *source):
+                        with lock:
+                            if expired.is_set():
+                                raise TimeoutError("Pre-rasterization deadline passed")
+                            # One copy only: CUPS repeats raw files once per requested copy.
+                            proc = subprocess.Popen(
+                                [str(FILTER_DIR / name), job_str, "hp-printer", "job", "1", opt_str, *source],
+                                stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                            )
+                            procs.append(proc)
+                            return proc
+
+                    timer = threading.Timer(timeout, on_deadline)
+                    timer.daemon = True
+                    timer.start()
                     out = bytearray()
                     try:
-                        while True:
-                            chunk = p2.stdout.read(65536)
-                            if not chunk:
-                                break
+                        p0 = spawn("pdftopdf", subprocess.DEVNULL, tmp_path)
+                        p1 = spawn("gstoraster", p0.stdout)
+                        p0.stdout.close()
+                        p2 = spawn("hpcups", p1.stdout)
+                        p1.stdout.close()
+                        while chunk := p2.stdout.read(65536):
                             out.extend(chunk)
                             if len(out) > MAX_PCL_BYTES:
-                                p2.kill()
-                                p1.kill()
-                                p0.kill()
+                                kill_all()
                                 return None
+                    except BaseException:
+                        kill_all()
+                        raise
                     finally:
-                        p2.wait()
-                        p1.wait()
-                        p0.wait()
-                    if p0.returncode != 0 or p1.returncode != 0 or p2.returncode != 0 or len(out) < 64:
+                        timer.cancel()
+                        for proc in procs:
+                            proc.wait()
+                            if proc.stdout:
+                                proc.stdout.close()
+                    if expired.is_set() or any(proc.returncode != 0 for proc in procs) or len(out) < 64:
                         return None
                     return bytes(out)
 
-                pcl = await asyncio.wait_for(asyncio.to_thread(_run_pipeline), timeout=PRERASTER_TIMEOUT_SECONDS)
+                pcl = await asyncio.to_thread(_run_pipeline)
                 if pcl is not None:
                     log.info(
                         "Pre-rasterized job=%s pdf=%dKB -> pcl=%dKB in %.0f ms (%s)",

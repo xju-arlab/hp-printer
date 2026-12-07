@@ -1,8 +1,13 @@
+import asyncio
+import os
 import struct
+import time
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
+from hp_printer import preraster
 from hp_printer.auth import owner_key
 from hp_printer.config import GatewayConfig
 from hp_printer.gateway import create_app
@@ -20,7 +25,7 @@ def test_extract_job_options_maps_quality_color_and_media():
         Attribute(0x23, b"finishings", struct.pack("!i", 3)),
     ]))
     opts = extract_job_options(msg)
-    assert build_filter_option_string(opts) == (2, "PageSize=A4 ColorModel=KGray cupsPrintQuality=High")
+    assert build_filter_option_string(opts) == "PageSize=A4 ColorModel=KGray cupsPrintQuality=High"
 
 
 def test_extract_job_options_accepts_standard_a4_media_col():
@@ -34,7 +39,7 @@ def test_extract_job_options_accepts_standard_a4_media_col():
         Attribute(0x44, b"print-color-mode", b"color"),
     ]))
     opts = extract_job_options(msg)
-    assert build_filter_option_string(opts) == (1, "PageSize=A4 ColorModel=RGB cupsPrintQuality=Draft")
+    assert build_filter_option_string(opts) == "PageSize=A4 ColorModel=RGB cupsPrintQuality=Draft"
 
 
 def test_extract_job_options_bails_on_unsupported_page_ranges():
@@ -119,3 +124,58 @@ def test_gateway_prerasterizes_queued_pdf_when_cups_busy_and_serves_my_jobs(tmp_
         assert cancel.json()["ok"] is True
         assert cancelled_ids == [77]
 
+
+
+def test_uncollated_copies_fall_back_to_native_cups():
+    msg = request(0x0005)
+    msg.groups.append(Group(2, [
+        Attribute(0x21, b"copies", struct.pack("!i", 2)),
+        Attribute(0x44, b"multiple-document-handling", b"separate-documents-uncollated-copies"),
+    ]))
+    assert build_filter_option_string(extract_job_options(msg)) is None
+
+
+@pytest.fixture
+def fake_filters(tmp_path, monkeypatch):
+    filters = tmp_path / "filter"
+    filters.mkdir()
+    ppd = tmp_path / "printer.ppd"
+    ppd.write_text("*PPD-Adobe: \"4.3\"\n")
+    monkeypatch.setattr(preraster, "FILTER_DIR", filters)
+    monkeypatch.setenv("FILTER_LOG", str(tmp_path / "argv.log"))
+    monkeypatch.setenv("FILTER_PID", str(tmp_path / "gstoraster.pid"))
+
+    def install(gstoraster_body):
+        scripts = {
+            "pdftopdf": 'echo "pdftopdf $4" >> "$FILTER_LOG"; cat "$6"',
+            "gstoraster": 'echo "gstoraster $4" >> "$FILTER_LOG"; ' + gstoraster_body,
+            "hpcups": 'echo "hpcups $4" >> "$FILTER_LOG"; cat; head -c 80 /dev/zero',
+        }
+        for name, body in scripts.items():
+            script = filters / name
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o755)
+        return PreRasterizer(ppd)
+
+    return install, tmp_path
+
+
+def test_pipeline_renders_a_single_copy_because_cups_repeats_raw_files(fake_filters):
+    install, tmp_path = fake_filters
+    rasterizer = install("cat")
+    pdf = b"%PDF-1.4 two copies requested"
+    pcl = asyncio.run(rasterizer.render_pdf(pdf, {"copies": 2}, job_id=9))
+    assert pcl is not None and pcl.startswith(pdf)
+    assert (tmp_path / "argv.log").read_text().split("\n")[:3] == ["pdftopdf 1", "gstoraster 1", "hpcups 1"]
+
+
+def test_pipeline_is_killed_when_the_deadline_passes(fake_filters, monkeypatch):
+    install, tmp_path = fake_filters
+    rasterizer = install('echo $$ > "$FILTER_PID"; exec sleep 30')
+    monkeypatch.setattr(preraster, "PRERASTER_TIMEOUT_SECONDS", 0.5)
+    started = time.monotonic()
+    assert asyncio.run(rasterizer.render_pdf(b"%PDF-1.4 slow", {}, job_id=3)) is None
+    assert time.monotonic() - started < 5
+    pid = int((tmp_path / "gstoraster.pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
