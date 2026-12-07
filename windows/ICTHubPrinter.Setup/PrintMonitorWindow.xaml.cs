@@ -247,13 +247,7 @@ public partial class PrintMonitorWindow : Window
         PaperAlertWash.Opacity = 0.11 + pulse * 0.20;
         PaperAlertVignette.Opacity = 0.35 + pulse * 0.38;
         PaperAlertBorder.Opacity = 0.45 + pulse * 0.50;
-        PaperAlertGlow.Opacity = 0.35 + pulse * 0.35;
-        PaperAlertGlow.BlurRadius = 20 + pulse * 12;
-        PaperAlertRing.Opacity = Math.Max(0, (1.0 - raw) * 0.6);
-        var ringScale = 0.94 + raw * 0.64;
-        PaperAlertRingScale.ScaleX = ringScale;
-        PaperAlertRingScale.ScaleY = ringScale;
-        var triScale = 1.0 + pulse * 0.06;
+        var triScale = 1.0 + pulse * 0.05;
         PaperAlertTriangleScale.ScaleX = triScale;
         PaperAlertTriangleScale.ScaleY = triScale;
     }

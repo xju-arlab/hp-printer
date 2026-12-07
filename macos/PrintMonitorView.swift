@@ -222,9 +222,7 @@ struct PrintMonitorView: View {
                 let u = (raw - 0.34) / 0.66
                 return 0.5 * (1.0 + cos(u * .pi))
             }()
-            let ringExpand = reduceMotion ? 0.35 : raw
-
-            PaperEmptyAlert(pulse: pulse, ringExpand: ringExpand)
+            PaperEmptyAlert(pulse: pulse)
                 .allowsHitTesting(false)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("缺纸警告，请补纸后继续")
