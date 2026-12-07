@@ -71,6 +71,9 @@ internal sealed record MonitorTelemetrySnapshot(
 
 internal sealed class PrintMonitorController : IDisposable
 {
+    /// <summary>Jobs from /v1/my-jobs; ClockOffset is the gateway clock minus this PC's clock.</summary>
+    private sealed record RemoteJobsSnapshot(List<MonitorJobItem> Jobs, TimeSpan? ClockOffset);
+
     private const string PrinterName = "算法实验室·惠普打印机";
     private const string StatusUrl = "http://127.0.0.1:18765/v1/status";
     private const string EventsUrl = "http://127.0.0.1:18765/v1/print-events";
@@ -103,7 +106,8 @@ internal sealed class PrintMonitorController : IDisposable
     private readonly DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
 
     private readonly Dictionary<int, MonitorJobItem> trackedJobs = [];
-    private readonly HashSet<int> dismissedJobIds = [];
+    // Spooler job IDs and gateway job IDs are separate number spaces, so dismissals keep the source.
+    private readonly HashSet<(bool Remote, int JobId)> dismissedJobs = [];
     private readonly HashSet<int> presentedJobIds = [];
     private readonly HashSet<int> cancellingJobIds = [];
 
@@ -116,6 +120,8 @@ internal sealed class PrintMonitorController : IDisposable
     private bool fetchingTelemetry;
     private DateTimeOffset lastTelemetryFetch = DateTimeOffset.MinValue;
     private DateTimeOffset lastPrintEventUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset? closedAtUtc;
+    private TimeSpan remoteClockOffset = TimeSpan.Zero;
     private int syntheticJobCounter = -1;
     private string? queueMessage;
     private MonitorTelemetrySnapshot? telemetry;
@@ -260,7 +266,7 @@ internal sealed class PrintMonitorController : IDisposable
         _ = Task.Run(async () =>
         {
             var spooler = PrintSpooler.ReadQueue(PrinterName);
-            List<MonitorJobItem>? remote = null;
+            RemoteJobsSnapshot? remote = null;
             if (!spooler.Paused && (preferRemote || spooler.Jobs.Count > 0))
                 remote = await FetchRemoteJobsAsync(lifetimeCts.Token);
             return (spooler, remote);
@@ -295,7 +301,7 @@ internal sealed class PrintMonitorController : IDisposable
         return null;
     }
 
-    private async Task<List<MonitorJobItem>?> FetchRemoteJobsAsync(CancellationToken token)
+    private async Task<RemoteJobsSnapshot?> FetchRemoteJobsAsync(CancellationToken token)
     {
         var key = ReadMonitorKey();
         if (key is null) return null;
@@ -320,7 +326,11 @@ internal sealed class PrintMonitorController : IDisposable
                 list.Add(new MonitorJobItem(id, string.IsNullOrWhiteSpace(name) ? "未命名文档" : name, state, submitted,
                     HandedOffAtUtc: submitted, PreRasterized: preRaster, IsRemote: true));
             }
-            return list;
+            TimeSpan? clockOffset = doc.RootElement.TryGetProperty("serverTime", out var serverTimeEl)
+                && serverTimeEl.TryGetInt64(out var serverSec)
+                    ? DateTimeOffset.FromUnixTimeSeconds(serverSec) - DateTimeOffset.UtcNow
+                    : null;
+            return new RemoteJobsSnapshot(list, clockOffset);
         }
         catch (Exception)
         {
@@ -348,18 +358,32 @@ internal sealed class PrintMonitorController : IDisposable
         }
     }
 
-    private void ApplySnapshot(SpoolerSnapshot snapshot, List<MonitorJobItem>? remoteJobs, bool triggeredByPrintEvent)
+    /// <summary>
+    /// Closing hides every print that existed by then. One print is a spooler job here and a gateway job
+    /// on the Pi, so dismissing only the IDs on screen let the other identity reopen the panel; anything
+    /// submitted before the close stays hidden until a newer job arrives.
+    /// </summary>
+    private bool IsDismissed(bool remote, int jobId, DateTimeOffset submittedUtc)
+    {
+        if (dismissedJobs.Contains((remote, jobId))) return true;
+        if (closedAtUtc is not { } closed) return false;
+        // Gateway times come from the Pi's clock; shift them onto this PC's clock first.
+        return (remote ? submittedUtc - remoteClockOffset : submittedUtc) <= closed;
+    }
+
+    private void ApplySnapshot(SpoolerSnapshot snapshot, RemoteJobsSnapshot? remoteJobs, bool triggeredByPrintEvent)
     {
         var now = DateTimeOffset.UtcNow;
         var seenIds = new HashSet<int>();
         var physicalProcessing = telemetry?.Current == true && telemetry.State == "processing";
         queuePaused = snapshot.Exists && snapshot.Paused;
+        if (remoteJobs?.ClockOffset is { } clockOffset) remoteClockOffset = clockOffset;
 
         if (!queuePaused && remoteJobs is not null)
         {
-            foreach (var rj in remoteJobs)
+            foreach (var rj in remoteJobs.Jobs)
             {
-                if (dismissedJobIds.Contains(rj.JobId)) continue;
+                if (IsDismissed(remote: true, rj.JobId, rj.SubmittedUtc)) continue;
                 var isRelevant = trackedJobs.ContainsKey(rj.JobId)
                     || rj.SubmittedUtc >= startedUtc.AddSeconds(-3)
                     || rj.Outstanding;
@@ -380,7 +404,7 @@ internal sealed class PrintMonitorController : IDisposable
         {
             foreach (var sj in snapshot.Jobs)
             {
-                if (dismissedJobIds.Contains(sj.JobId)) continue;
+                if (IsDismissed(remote: false, sj.JobId, sj.SubmittedUtc)) continue;
                 var isRelevant = trackedJobs.ContainsKey(sj.JobId)
                     || sj.SubmittedUtc >= startedUtc.AddSeconds(-3)
                     || sj.Outstanding;
@@ -399,7 +423,9 @@ internal sealed class PrintMonitorController : IDisposable
         }
 
         // If /v1/print-events fired for a fast tiny job before EnumJobs/my-jobs observed it, show it immediately.
-        if (triggeredByPrintEvent && !trackedJobs.Values.Any(j => j.Outstanding))
+        // A job dismissed mid-upload still emits Send-Document events; those must not reopen the panel.
+        var dismissedJobStillSending = snapshot.Jobs.Any(sj => sj.Outstanding && IsDismissed(remote: false, sj.JobId, sj.SubmittedUtc));
+        if (triggeredByPrintEvent && !dismissedJobStillSending && !trackedJobs.Values.Any(j => j.Outstanding))
         {
             var synId = syntheticJobCounter--;
             trackedJobs[synId] = new MonitorJobItem(synId, "打印任务", 5, now, HandedOffAtUtc: now);
@@ -624,8 +650,9 @@ internal sealed class PrintMonitorController : IDisposable
 
     public void ClosePanel()
     {
-        foreach (var id in trackedJobs.Keys)
-            if (id > 0) dismissedJobIds.Add(id);
+        closedAtUtc = DateTimeOffset.UtcNow;
+        foreach (var job in trackedJobs.Values)
+            if (job.JobId > 0) dismissedJobs.Add((job.IsRemote, job.JobId));
         trackedJobs.Clear();
         presentedJobIds.Clear();
         cancellingJobIds.Clear();

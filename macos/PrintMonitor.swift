@@ -64,6 +64,8 @@ struct MonitorJob: Identifiable, Equatable {
 
         let jobs: [MonitorJob]
         let pause: Pause?
+        /// Gateway clock minus this Mac's clock, when the jobs came from `/v1/my-jobs`.
+        var remoteClockOffset: TimeInterval? = nil
         var paused: Bool { pause != nil }
     }
 
@@ -96,6 +98,7 @@ struct MonitorJob: Identifiable, Equatable {
             let preRasterized: Bool?
         }
         let jobs: [Item]
+        let serverTime: Int?
     }
 
     private static func readMonitorKey() -> String? {
@@ -104,18 +107,18 @@ struct MonitorJob: Identifiable, Equatable {
         return key.count == 43 ? key : nil
     }
 
-    private static func readRemoteJobs() -> [MonitorJob]? {
+    private static func readRemoteQueue() -> Queue? {
         guard let key = readMonitorKey(),
               let url = URL(string: "http://127.0.0.1:18765/v1/my-jobs") else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         request.setValue(key, forHTTPHeaderField: "X-ICTHub-Print-Monitor")
         let semaphore = DispatchSemaphore(value: 0)
-        var result: [MonitorJob]?
+        var result: Queue?
         remoteSession.dataTask(with: request) { data, response, _ in
             defer { semaphore.signal() }
             guard let data, (response as? HTTPURLResponse)?.statusCode == 200,
                   let decoded = try? JSONDecoder().decode(RemoteJobsResponse.self, from: data) else { return }
-            result = decoded.jobs.compactMap { item in
+            let jobs: [MonitorJob] = decoded.jobs.compactMap { item in
                 guard item.id > 0, item.created > 0 else { return nil }
                 return MonitorJob(
                     id: Key(number: item.id, created: item.created, remote: true),
@@ -125,6 +128,8 @@ struct MonitorJob: Identifiable, Equatable {
                     preRasterized: item.preRasterized == true
                 )
             }
+            let offset = decoded.serverTime.map { TimeInterval($0) - Date().timeIntervalSince1970 }
+            result = Queue(jobs: jobs, pause: nil, remoteClockOffset: offset)
         }.resume()
         _ = semaphore.wait(timeout: .now() + 2.2)
         return result
@@ -155,7 +160,7 @@ struct MonitorJob: Identifiable, Equatable {
         var pointer: UnsafeMutablePointer<cups_job_t>?
         let count = cupsGetJobs(&pointer, queueName, 1, CUPS_WHICHJOBS_ALL)
         guard count >= 0, cupsLastError().rawValue < 0x0400 else {
-            return preferRemote ? readRemoteJobs().map { Queue(jobs: $0, pause: nil) } : nil
+            return preferRemote ? readRemoteQueue() : nil
         }
         var localJobs: [MonitorJob] = []
         if let pointer {
@@ -176,8 +181,8 @@ struct MonitorJob: Identifiable, Equatable {
         }
         let now = Int(Date().timeIntervalSince1970)
         let recentLocal = localJobs.contains { $0.outstanding || (now - $0.id.created) <= 45 }
-        if (preferRemote || recentLocal), let remoteJobs = readRemoteJobs() {
-            return Queue(jobs: remoteJobs, pause: nil)
+        if preferRemote || recentLocal, let remote = readRemoteQueue() {
+            return remote
         }
         return Queue(jobs: localJobs, pause: nil)
     }
@@ -319,6 +324,8 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private let log = Logger(subsystem: "top.icthub.printer", category: "monitor")
     private let started = Int(Date().timeIntervalSince1970)
     private var dismissed: Set<MonitorJob.Key> = []
+    private var closedAt: TimeInterval?
+    private var remoteClockOffset: TimeInterval = 0
     private var presented: Set<MonitorJob.Key> = []
     private var revealTask: Task<Void, Never>?
     private var advanceTask: Task<Void, Never>?
@@ -409,6 +416,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             self.readingJobs = false
             let (queue, failed) = result
             if let current = queue {
+                if let offset = current.remoteClockOffset { self.remoteClockOffset = offset }
                 self.checkedPause = current.pause
                 self.updateJobs(current.jobs, paused: current.paused)
                 if let failed { self.restoreQueue(skipping: failed, confirmedUploadFailure: true) }
@@ -424,12 +432,17 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         let now = Int(Date().timeIntervalSince1970)
         let physicalProcessing = telemetry?.current == true && telemetry?.state == "processing"
         var byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
-        // If remote /v1/my-jobs is active, replace any temporary local-CUPS shadow entries.
-        if current.contains(where: { $0.id.remote }) {
+        let accepted = current.filter { rawJob in
+            !dismissed.contains(rawJob.id) && !predatesClose(rawJob.id) &&
+                (byID[rawJob.id] != nil || rawJob.id.created >= started || rawJob.outstanding)
+        }
+        // Gateway jobs from /v1/my-jobs replace the temporary local-CUPS shadows, but only once the
+        // gateway has something to show: otherwise the list flips between the shadow and nothing on
+        // alternate polls, and the panel flickers.
+        if accepted.contains(where: { $0.id.remote }) {
             byID = byID.filter { $0.key.remote }
         }
-        for rawJob in current where !dismissed.contains(rawJob.id) &&
-            (byID[rawJob.id] != nil || rawJob.id.created >= started || rawJob.outstanding) {
+        for rawJob in accepted {
             var job = rawJob
             // Defensive guard: with ?waitjob=false on local CUPS, never falsely mark a local-only
             // job Completed while the physical printer on pi4 is still printing.
@@ -577,8 +590,18 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
         }
     }
 
+    /// Closing hides every print that existed by then. The same print is local CUPS job N here and
+    /// gateway job M on the Pi, so dismissing only the keys on screen let the other identity reopen
+    /// the panel; anything created before the close stays hidden until a newer job arrives.
+    private func predatesClose(_ id: MonitorJob.Key) -> Bool {
+        guard let closedAt else { return false }
+        // Gateway times come from the Pi's clock; shift them onto this Mac's clock first.
+        return TimeInterval(id.created) - (id.remote ? remoteClockOffset : 0) <= closedAt
+    }
+
     func close() {
         log.notice("Monitor closed")
+        closedAt = Date().timeIntervalSince1970
         dismissed.formUnion(jobs.map(\.id))
         presented.removeAll(keepingCapacity: true)
         revealTask?.cancel()
