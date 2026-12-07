@@ -46,7 +46,7 @@ swiftc -parse-as-library -swift-version 5 -O -target "$ARCH-apple-macosx13.0" \
 swiftc -parse-as-library -swift-version 5 -O -target "$ARCH-apple-macosx13.0" \
   -I "$ROOT/macos/CUPS" -framework AppKit -framework SwiftUI \
   "$ROOT/macos/PrintMonitor.swift" "$ROOT/macos/PrintMonitorCamera.swift" \
-  "$ROOT/macos/PrintMonitorView.swift" "$ROOT/macos/AlignmentGuideView.swift" \
+  "$ROOT/macos/PrintMonitorView.swift" "$ROOT/macos/PaperEmptyAlert.swift" "$ROOT/macos/AlignmentGuideView.swift" \
   "$ROOT/macos/MonitorAppearance.swift" -o "$APP/Contents/MacOS/ICTHubPrintMonitor"
 
 for entry in '16 16x16' '32 16x16@2x' '32 32x32' '64 32x32@2x' \

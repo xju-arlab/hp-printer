@@ -188,36 +188,59 @@
             </Rectangle>
             <Border x:Name="PaperAlertBorder" CornerRadius="13" BorderThickness="2.2" BorderBrush="#FF4542"/>
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-              <Grid Width="88" Height="74" HorizontalAlignment="Center" Margin="0,0,0,10">
-                <Ellipse x:Name="PaperAlertRing" Width="62" Height="62" Stroke="#FF4542" StrokeThickness="2"
+              <!-- Keep in sync with macos/PaperEmptyAlert.swift -->
+              <Grid Width="88" Height="74" HorizontalAlignment="Center" Margin="0,0,0,12">
+                <Ellipse x:Name="PaperAlertRing" Width="62" Height="62" Stroke="#FFFFFF" StrokeThickness="1.6"
                          HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
                   <Ellipse.RenderTransform>
                     <ScaleTransform x:Name="PaperAlertRingScale" ScaleX="1" ScaleY="1"/>
                   </Ellipse.RenderTransform>
                 </Ellipse>
-                <Border x:Name="PaperAlertMedallion" Width="64" Height="64" CornerRadius="32"
-                        Background="#C2170508" BorderBrush="#D9FF4542" BorderThickness="1.4"
-                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                <Canvas Width="36" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
-                        RenderTransformOrigin="0.5,0.55">
-                  <Canvas.RenderTransform>
-                    <ScaleTransform x:Name="PaperAlertTriangleScale" ScaleX="1" ScaleY="1"/>
-                  </Canvas.RenderTransform>
-                  <Path Fill="#FF3B30" Stroke="#FFD2D0" StrokeThickness="0.6" StrokeLineJoin="Round"
-                        Data="M 18,2 L 34,31 C 34.7,32.2 33.8,33.5 32.4,33.5 L 3.6,33.5 C 2.2,33.5 1.3,32.2 2,31 Z"/>
-                  <Rectangle Canvas.Left="16.4" Canvas.Top="11.5" Width="3.2" Height="11.5" RadiusX="1.6" RadiusY="1.6" Fill="#FFFFFF"/>
-                  <Ellipse Canvas.Left="16.2" Canvas.Top="25.6" Width="3.6" Height="3.6" Fill="#FFFFFF"/>
-                </Canvas>
+                <!-- Glossy alert-red medallion with a pulsing red glow -->
+                <Grid Width="60" Height="60" HorizontalAlignment="Center" VerticalAlignment="Center">
+                  <Grid.Effect>
+                    <DropShadowEffect x:Name="PaperAlertGlow" Color="#E3263D" ShadowDepth="0" BlurRadius="20" Opacity="0.5"/>
+                  </Grid.Effect>
+                  <Ellipse Stroke="#B3FFFFFF" StrokeThickness="1.5">
+                    <Ellipse.Fill>
+                      <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                        <GradientStop Color="#FF7066" Offset="0"/>
+                        <GradientStop Color="#E3263D" Offset="1"/>
+                      </LinearGradientBrush>
+                    </Ellipse.Fill>
+                  </Ellipse>
+                  <Ellipse Margin="2">
+                    <Ellipse.Fill>
+                      <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,0.5">
+                        <GradientStop Color="#52FFFFFF" Offset="0"/>
+                        <GradientStop Color="#00FFFFFF" Offset="1"/>
+                      </LinearGradientBrush>
+                    </Ellipse.Fill>
+                  </Ellipse>
+                </Grid>
+                <!-- White warning triangle with a red exclamation mark -->
+                <Viewbox Width="30" Height="28.3" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,0,2">
+                  <Canvas Width="36" Height="34" RenderTransformOrigin="0.5,0.55">
+                    <Canvas.RenderTransform>
+                      <ScaleTransform x:Name="PaperAlertTriangleScale" ScaleX="1" ScaleY="1"/>
+                    </Canvas.RenderTransform>
+                    <Path Fill="#FFFFFF"
+                          Data="M 18,2 L 34,31 C 34.7,32.2 33.8,33.5 32.4,33.5 L 3.6,33.5 C 2.2,33.5 1.3,32.2 2,31 Z"/>
+                    <Rectangle Canvas.Left="16.4" Canvas.Top="11.5" Width="3.2" Height="11.5" RadiusX="1.6" RadiusY="1.6" Fill="#E3263D"/>
+                    <Ellipse Canvas.Left="16.2" Canvas.Top="25.6" Width="3.6" Height="3.6" Fill="#E3263D"/>
+                  </Canvas>
+                </Viewbox>
               </Grid>
-              <Border x:Name="PaperAlertPill" CornerRadius="12" Padding="16,6" HorizontalAlignment="Center"
-                      Background="#D61C0508" BorderBrush="#CCFF4542" BorderThickness="1">
-                <StackPanel HorizontalAlignment="Center">
-                  <TextBlock Text="缺纸" Foreground="#FFFFFF" FontSize="14.5" FontWeight="Bold"
-                             HorizontalAlignment="Center" TextWrapping="NoWrap"/>
-                  <TextBlock Text="请补纸后继续" Foreground="#CCFFFFFF" FontSize="10" FontWeight="Medium"
-                             HorizontalAlignment="Center" Margin="0,2,0,0" TextWrapping="NoWrap"/>
-                </StackPanel>
-              </Border>
+              <!-- Plain caption, no backing card; a deep-red shadow keeps it legible over the video -->
+              <StackPanel HorizontalAlignment="Center">
+                <StackPanel.Effect>
+                  <DropShadowEffect Color="#8C1220" ShadowDepth="1" Direction="270" BlurRadius="8" Opacity="0.8"/>
+                </StackPanel.Effect>
+                <TextBlock Text="缺纸" Foreground="#FFFFFF" FontSize="16" FontWeight="Bold"
+                           HorizontalAlignment="Center" TextWrapping="NoWrap"/>
+                <TextBlock Text="请补纸后继续" Foreground="#EBFFFFFF" FontSize="11" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" Margin="0,3,0,0" TextWrapping="NoWrap"/>
+              </StackPanel>
             </StackPanel>
           </Grid>
 

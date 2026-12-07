@@ -223,79 +223,11 @@ struct PrintMonitorView: View {
                 return 0.5 * (1.0 + cos(u * .pi))
             }()
             let ringExpand = reduceMotion ? 0.35 : raw
-            let crimson = Color(red: 0.94, green: 0.16, blue: 0.22)
-            let brightRed = Color(red: 1.0, green: 0.27, blue: 0.26)
 
-            ZStack {
-                // Full-frame breathing crimson wash + darker perimeter vignette (keeps video readable)
-                crimson.opacity(0.11 + pulse * 0.20)
-                RadialGradient(
-                    colors: [
-                        Color.clear,
-                        crimson.opacity(0.14 + pulse * 0.24),
-                        Color(red: 0.45, green: 0.03, blue: 0.06).opacity(0.32 + pulse * 0.22),
-                    ],
-                    center: .center,
-                    startRadius: 34,
-                    endRadius: 195
-                )
-
-                // Pulsing inner crimson alert frame
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(brightRed.opacity(0.45 + pulse * 0.50), lineWidth: 2.2)
-
-                // Center red warning triangle + exclamation mark & bottom "缺纸" badge
-                VStack(spacing: 10) {
-                    ZStack {
-                        // Expanding danger sonar halo
-                        Circle()
-                            .strokeBorder(brightRed.opacity((1.0 - ringExpand) * 0.65), lineWidth: 2)
-                            .frame(width: 58 + ringExpand * 40, height: 58 + ringExpand * 40)
-
-                        // Frosted crimson-obsidian medallion for razor-sharp contrast over any video background
-                        Circle()
-                            .fill(Color(red: 0.09, green: 0.02, blue: 0.03).opacity(0.76))
-                            .frame(width: 64, height: 64)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(brightRed.opacity(0.55 + pulse * 0.40), lineWidth: 1.4)
-                            )
-                            .shadow(color: crimson.opacity(0.55 * pulse), radius: 14)
-
-                        // Sharp red warning triangle with white exclamation mark
-                        ZStack {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 32, weight: .bold))
-                                .symbolRenderingMode(.palette)
-                                .foregroundStyle(Color.white, brightRed)
-                                .offset(y: -1.5)
-                        }
-                        .scaleEffect(1.0 + pulse * 0.08)
-                    }
-                    .frame(width: 88, height: 74)
-
-                    VStack(spacing: 2) {
-                        Text("缺纸")
-                            .font(.system(size: 14.5, weight: .bold))
-                            .tracking(1.5)
-                            .foregroundStyle(.white)
-                        Text("请补纸后继续")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.80))
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-                    .background(Color(red: 0.11, green: 0.02, blue: 0.03).opacity(0.84), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(brightRed.opacity(0.55 + pulse * 0.35), lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
-                }
-            }
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("缺纸警告，请补纸后继续")
+            PaperEmptyAlert(pulse: pulse, ringExpand: ringExpand)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("缺纸警告，请补纸后继续")
         }
     }
 
