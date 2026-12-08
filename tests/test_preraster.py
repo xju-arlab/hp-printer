@@ -166,7 +166,8 @@ def test_pipeline_renders_a_single_copy_because_cups_repeats_raw_files(fake_filt
     pdf = b"%PDF-1.4 two copies requested"
     pcl = asyncio.run(rasterizer.render_pdf(pdf, {"copies": 2}, job_id=9))
     assert pcl is not None and pcl.startswith(pdf)
-    assert (tmp_path / "argv.log").read_text().split("\n")[:3] == ["pdftopdf 1", "gstoraster 1", "hpcups 1"]
+    # The three filters start concurrently, so only the set of logged lines is stable, not their order.
+    assert sorted((tmp_path / "argv.log").read_text().splitlines()) == ["gstoraster 1", "hpcups 1", "pdftopdf 1"]
 
 
 def test_pipeline_is_killed_when_the_deadline_passes(fake_filters, monkeypatch):
