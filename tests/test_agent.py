@@ -79,7 +79,7 @@ def test_mac_lan_print_batches_and_status_do_not_use_public_gateway(tmp_path, mo
         key = (tmp_path / "monitor.key").read_text()
         print_request(client)
         assert client.get("/health").json()["route"] == "lan"
-        assert client.get("/v1/status").json() == {"online": True}
+        assert client.get("/v1/status").json() == {"online": True, "loginRequired": False}
         assert client.get(CAMERA_BATCH_PATH).status_code == 403
         batch = client.get(CAMERA_BATCH_PATH, params={"after": 123}, headers={MONITOR_HEADER: key})
         assert batch.content == b"batch"

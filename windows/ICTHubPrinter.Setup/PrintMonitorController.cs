@@ -57,7 +57,8 @@ internal sealed record MonitorTelemetrySnapshot(
     bool SuppliesApproximate,
     List<MonitorSupplyInfo> Supplies,
     MonitorCalibrationInfo? Calibration,
-    DateTimeOffset CheckedAt)
+    DateTimeOffset CheckedAt,
+    bool LoginRequired = false)
 {
     public bool Current => Online && !Stale;
     public bool IsPaperEmpty => Current && PaperEmpty;
@@ -582,12 +583,14 @@ internal sealed class PrintMonitorController : IDisposable
             RestoringQueue: restoringQueue,
             CanReviewQueue: canReview,
             CancellingIds: new HashSet<int>(cancellingJobIds),
-            QueueMessage: queueMessage,
+            // The agent refuses jobs once its sign-in is gone while the spooler still says printing.
+            QueueMessage: queueMessage ?? (telemetry?.LoginRequired == true ? "登录已失效，请重新运行安装包并选择登录" : null),
             Telemetry: telemetry,
             CameraFrame: currentFrame,
             CameraActive: camera.Active,
             CameraStatus: camera.Status,
-            ShowingGuide: ShowingGuide));
+            ShowingGuide: ShowingGuide,
+            LoginRequired: telemetry?.LoginRequired == true));
     }
 
     public void SelectJob(int jobId)
@@ -747,7 +750,8 @@ internal sealed class PrintMonitorController : IDisposable
                 SuppliesApproximate: !root.TryGetProperty("suppliesApproximate", out var approx) || approx.ValueKind != JsonValueKind.False,
                 Supplies: supplies,
                 Calibration: calibration,
-                CheckedAt: checkedAt);
+                CheckedAt: checkedAt,
+                LoginRequired: Bool(root, "loginRequired"));
         }
         catch (Exception)
         {
@@ -777,4 +781,5 @@ internal sealed record PrintMonitorViewState(
     BitmapImage? CameraFrame,
     bool CameraActive,
     string CameraStatus,
-    bool ShowingGuide);
+    bool ShowingGuide,
+    bool LoginRequired);

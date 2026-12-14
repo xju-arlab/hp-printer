@@ -8,6 +8,7 @@ import os
 import plistlib
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -17,7 +18,7 @@ import httpx
 
 from . import __version__
 from .agent import Routing, create_agent
-from .auth import AuthError, TokenVerifier, browser_login, refresh_tokens
+from .auth import AuthError, TokenVerifier, browser_login, refresh_tokens, tls_context
 from .config import (
     LOCAL_PORT,
     LOCAL_URL,
@@ -76,6 +77,9 @@ def _authorize(allow_browser=True):
             tokens = refresh_tokens(tokens)
         except (AuthError, OSError, httpx.HTTPError):
             tokens = None
+        else:
+            # The provider may rotate the refresh token; keep the new pair even if a later step fails.
+            save_tokens(tokens)
     except (OSError, ValueError, KeyError):
         tokens = None
     if tokens is None:
@@ -110,7 +114,7 @@ def _launchctl(*arguments):
 
 def _bootstrap_gui_agent(plist: Path):
     # launchd may still be releasing the previous service immediately after bootout.
-    for _ in range(8):
+    for _ in range(20):
         result = _launchctl("bootstrap", f"gui/{os.getuid()}", str(plist))
         if result.returncode == 0:
             return True
@@ -118,10 +122,45 @@ def _bootstrap_gui_agent(plist: Path):
     return False
 
 
+def _wait_until_unloaded(label: str, timeout: float = 20):
+    deadline = time.monotonic() + timeout
+    while _launchctl("print", f"gui/{os.getuid()}/{label}").returncode == 0 and time.monotonic() < deadline:
+        time.sleep(0.25)
+
+
+def _agent_processes():
+    command = f"{BACKEND} --agent"
+    listing = _run(["/bin/ps", "-axo", "pid=,command="]).stdout
+    pids = []
+    for line in listing.splitlines():
+        pid, _, arguments = line.strip().partition(" ")
+        if pid.isdigit() and arguments.strip() == command and int(pid) != os.getpid():
+            pids.append(int(pid))
+    return pids
+
+
+def _stop_agent_processes():
+    # launchd only stops the PyInstaller bootloader it spawned. A wedged child outlives it,
+    # keeps an old version spinning and can hold the IPP port, so end leftovers explicitly.
+    pids = _agent_processes()
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while pids and time.monotonic() < deadline:
+        time.sleep(0.25)
+        pids = _agent_processes()
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
 def _stop_agent():
     uid = os.getuid()
     _launchctl("bootout", f"gui/{uid}/{LABEL}")
     _launchctl("bootout", f"gui/{uid}", str(PLIST))
+    _wait_until_unloaded(LABEL)
+    _stop_agent_processes()
     PLIST.unlink(missing_ok=True)
 
 
@@ -144,6 +183,8 @@ def _start_agent():
     PLIST.chmod(0o600)
     uid = os.getuid()
     _launchctl("bootout", f"gui/{uid}/{LABEL}")
+    _wait_until_unloaded(LABEL)
+    _stop_agent_processes()
     if not _bootstrap_gui_agent(PLIST):
         raise RuntimeError("无法启动打印后台，请重新打开安装程序。")
     _launchctl("kickstart", "-k", f"gui/{uid}/{LABEL}")
@@ -262,7 +303,13 @@ def main():
     parser.add_argument("--agent", action="store_true")
     parser.add_argument("--prepare-keychain", action="store_true")
     parser.add_argument("--monitor-source", type=Path)
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        # Build check: sign-in must verify TLS even where the bundled OpenSSL finds no system CAs.
+        certificates = tls_context().cert_store_stats()["x509_ca"]
+        print(json.dumps({"ok": certificates > 0, "version": __version__, "caCertificates": certificates}))
+        raise SystemExit(0 if certificates > 0 else 1)
     if args.prepare_keychain:
         try:
             load_tokens()

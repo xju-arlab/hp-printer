@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 import httpx
 import jwt
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .auth import AuthError, RefreshRejectedError, refresh_tokens
@@ -361,9 +361,13 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
         try:
             _, reply = await gateway_request(req.app.state.http, "GET", "/v1/status", timeout=5)
             reply.raise_for_status()
-            return Response(reply.content, media_type="application/json", headers=PRIVATE_FRAME)
-        except httpx.HTTPError:
+            body = reply.json()
+        except (httpx.HTTPError, ValueError):
             return Response(status_code=503, headers=PRIVATE_FRAME)
+        if isinstance(body, dict):
+            # The monitors poll only this endpoint, so tell them when jobs wait on a lost sign-in.
+            body["loginRequired"] = status["loginRequired"]
+        return JSONResponse(body, headers=PRIVATE_FRAME)
 
     def monitor_authorized(req):
         return bool(camera_key) and secrets.compare_digest(camera_key, monitor_key(req.headers))

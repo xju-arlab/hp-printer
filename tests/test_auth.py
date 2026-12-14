@@ -60,3 +60,17 @@ def test_jwks_outage_is_reported_as_network_error():
     verifier.keys = SimpleNamespace(get_signing_key_from_jwt=unavailable)
     with pytest.raises(AuthError, match="检查网络"):
         verifier.verify("synthetic-token")
+
+
+def test_signing_key_client_trusts_certifi_without_system_certificates(monkeypatch, tmp_path):
+    # v1.0.4's frozen macOS backend found no system CAs, so fetching signing keys failed TLS.
+    from hp_printer import auth
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "missing"))
+    auth.tls_context.cache_clear()
+    try:
+        context = auth.TokenVerifier().keys.ssl_context
+        assert context is not None and context.cert_store_stats()["x509_ca"] > 0
+    finally:
+        auth.tls_context.cache_clear()

@@ -1,12 +1,15 @@
+import functools
 import hashlib
 import hmac
 import secrets
+import ssl
 import time
 import webbrowser
 from base64 import urlsafe_b64encode
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import certifi
 import httpx
 import jwt
 
@@ -23,6 +26,19 @@ class AuthError(ValueError):
     pass
 
 
+@functools.cache
+def tls_context() -> ssl.SSLContext:
+    """System trust plus certifi, for urllib requests such as PyJWKClient's.
+
+    A frozen backend inherits its build interpreter's OpenSSL directory, which may not exist on
+    the user's machine (v1.0.4 looked under /Library/Frameworks/Python.framework). httpx already
+    carries certifi; without it here, sign-in failed TLS while every other request worked.
+    """
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 class TokenVerifier:
     def __init__(self, issuer=ISSUER, client_id=CLIENT_ID, required_group=REQUIRED_GROUP):
         if not issuer.startswith("https://"):
@@ -33,6 +49,7 @@ class TokenVerifier:
         self.keys = jwt.PyJWKClient(
             issuer + "jwks/", timeout=12, lifespan=SIGNING_KEY_CACHE_SECONDS,
             headers={"User-Agent": f"ICTHubPrinter/{__version__}", "Accept": "application/json"},
+            ssl_context=tls_context(),
         )
 
     def refresh_signing_keys(self):

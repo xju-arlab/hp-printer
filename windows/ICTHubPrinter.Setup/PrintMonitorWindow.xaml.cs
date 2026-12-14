@@ -126,7 +126,8 @@ public partial class PrintMonitorWindow : Window
 
         TaskCard.Visibility = Visibility.Visible;
         var paused = state.QueuePaused && job.Outstanding;
-        var running = job.InProgress && !paused;
+        var awaitingLogin = state.LoginRequired && job.Outstanding && !paused;
+        var running = job.InProgress && !paused && !awaitingLogin;
         var tint = job.State == 9 ? mintBrush : running ? accentBrush : amberBrush;
 
         TaskCircleBg.Fill = WithOpacity(tint, 0.14);
@@ -153,7 +154,7 @@ public partial class PrintMonitorWindow : Window
             _ => "M6,5 H10 V19 H6 Z M14,5 H18 V19 H14 Z",
         });
 
-        TaskStatusText.Text = paused ? "队列已暂停" : job.Label;
+        TaskStatusText.Text = paused ? "队列已暂停" : awaitingLogin ? "等待重新登录" : job.Label;
         TaskStatusText.Foreground = tint;
         TaskStatusText.Visibility = job.State == 9 ? Visibility.Collapsed : Visibility.Visible;
 

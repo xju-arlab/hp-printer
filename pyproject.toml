@@ -1,9 +1,10 @@
 [project]
 name = "hp-printer"
-version = "1.0.4"
+version = "1.0.5"
 description = "ICTHub authenticated IPP gateway and Windows/macOS printer installer"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "certifi>=2024.7.4",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
   "PyJWT[crypto]>=2.10,<3",

@@ -38,7 +38,7 @@ struct PrintMonitorView: View {
 
     var body: some View {
         let size = Self.size(for: controller.jobs.count, showingCamera: camera.frame != nil,
-                             showingMessage: controller.queueMessage != nil, showingGuide: controller.showingGuide)
+                             showingMessage: controller.notice != nil, showingGuide: controller.showingGuide)
         VStack(alignment: .leading, spacing: 12) {
             header
             if controller.showingGuide {
@@ -68,7 +68,7 @@ struct PrintMonitorView: View {
             }
             telemetryCard
             if !controller.otherJobs.isEmpty { taskQueue }
-            if let message = controller.queueMessage {
+            if let message = controller.notice {
                 Label(message, systemImage: "exclamationmark.circle")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(amber)
@@ -118,7 +118,8 @@ struct PrintMonitorView: View {
 
     private func taskCard(_ job: MonitorJob) -> some View {
         let paused = controller.queuePaused && job.outstanding
-        let running = job.inProgress && !paused
+        let awaitingLogin = controller.loginRequired && job.outstanding && !paused
+        let running = job.inProgress && !paused && !awaitingLogin
         let tint = job.state == 9 ? mint : running ? accent : amber
         return HStack(spacing: 11) {
             ZStack {
@@ -141,7 +142,7 @@ struct PrintMonitorView: View {
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 if job.state != 9 {
-                    Text(paused ? "队列已暂停" : job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
+                    Text(paused ? "队列已暂停" : awaitingLogin ? "等待重新登录" : job.label).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 jobName(job, prominent: job.state == 9)

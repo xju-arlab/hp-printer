@@ -274,6 +274,7 @@ struct MonitorTelemetry: Decodable {
     let suppliesApproximate: Bool?
     let calibration: Calibration?
     let checkedAt: Date
+    let loginRequired: Bool?
 
     static func read() async -> Self? {
         let url = URL(string: "http://127.0.0.1:18765/v1/status")!
@@ -309,6 +310,9 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     @Published private(set) var manualGuideOpen = false
 
     var showingGuide: Bool { manualGuideOpen || telemetry?.calibration?.needed == true }
+    /// The agent refuses jobs once its sign-in is gone while CUPS still reports them as printing.
+    var loginRequired: Bool { telemetry?.loginRequired == true }
+    var notice: String? { queueMessage ?? (loginRequired ? "登录已失效，请在 ICTHub Printer 中重新登录" : nil) }
 
     func toggleGuide() {
         manualGuideOpen.toggle()
@@ -627,9 +631,10 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
             let status = await MonitorTelemetry.read()
             guard !Task.isCancelled, let self else { return }
             let priorGuide = self.showingGuide
+            let priorNotice = self.notice != nil
             self.telemetry = status
             self.telemetryTask = nil
-            if self.showingGuide != priorGuide {
+            if self.showingGuide != priorGuide || (self.notice != nil) != priorNotice {
                 self.resizePanel()
             }
         }
@@ -638,7 +643,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
     private func preparePanel() {
         if panel == nil {
             let content = NSHostingView(rootView: PrintMonitorView(controller: self, camera: camera))
-            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil, showingGuide: showingGuide)),
+            let window = MonitorPanel(contentRect: NSRect(origin: .zero, size: PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: notice != nil, showingGuide: showingGuide)),
                                       styleMask: [.borderless, .nonactivatingPanel],
                                       backing: .buffered, defer: false)
             window.contentView = content
@@ -670,7 +675,7 @@ final class PrintMonitorController: NSObject, NSApplicationDelegate, ObservableO
 
     private func resizePanel() {
         guard let panel else { return }
-        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: queueMessage != nil, showingGuide: showingGuide)
+        let size = PrintMonitorView.size(for: jobs.count, showingCamera: camera.frame != nil, showingMessage: notice != nil, showingGuide: showingGuide)
         if panel.frame.size != size {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
         }

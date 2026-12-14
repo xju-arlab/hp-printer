@@ -15,6 +15,9 @@ STAGE="$WORK/dmg"
 OUT="$ROOT/dist/ICTHubPrinter-macos-$ARCH.dmg"
 
 cd "$ROOT"
+# A python.org framework interpreter (preinstalled on GitHub's macOS runners) bakes an OpenSSL
+# directory that users' Macs lack, so v1.0.4 could not verify sign-in. Build with uv's Python.
+export UV_PYTHON_PREFERENCE=only-managed
 (cd "$ROOT/macos/campus-relay" && CGO_ENABLED=0 go build -trimpath -o "$WORK/ICTHubCampusRelay" .)
 uv sync --locked --python 3.12 --group build
 uv run --locked --python 3.12 pyinstaller --noconfirm --clean --onefile \
@@ -24,6 +27,8 @@ uv run --locked --python 3.12 pyinstaller --noconfirm --clean --onefile \
   --collect-submodules uvicorn --collect-submodules hp_printer \
   --distpath "$WORK/backend" --workpath "$WORK/pyinstaller" \
   --specpath "$WORK" src/hp_printer/macos_entry.py
+# Sign-in has to verify TLS on a Mac with none of the build machine's certificate paths.
+SSL_CERT_FILE=/nonexistent SSL_CERT_DIR=/nonexistent "$WORK/backend/ICTHubPrinterBackend" --self-test
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET" "$STAGE" "$ROOT/dist"
 cp "$ROOT/macos/Info.plist" "$APP/Contents/Info.plist"
