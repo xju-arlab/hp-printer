@@ -172,7 +172,7 @@ def browser_login(timeout: int = 600) -> dict:
 
 
 class RefreshRejectedError(AuthError):
-    """Raised when the identity provider explicitly rejects a refresh token (HTTP 400/401)."""
+    """Raised when the identity provider explicitly rejects a refresh token (invalid_grant)."""
 
 
 _REFRESH_VERIFIER: TokenVerifier | None = None
@@ -185,9 +185,15 @@ def refresh_tokens(tokens: dict) -> dict:
             "grant_type": "refresh_token", "client_id": CLIENT_ID,
             "refresh_token": tokens.get("refresh_token", ""),
         })
-    if reply.status_code in (400, 401, 403):
-        raise RefreshRejectedError("登录授权已失效，请重新运行安装包并选择登录。")
     if reply.status_code != 200:
+        # Only invalid_grant means the token is dead. An edge 403 or a restarting server can also
+        # answer 4xx, and treating those as a rejection signed users out with a valid token.
+        try:
+            error = reply.json().get("error")
+        except (ValueError, AttributeError):
+            error = None
+        if error == "invalid_grant":
+            raise RefreshRejectedError("登录授权已失效，请重新运行安装包并选择登录。")
         raise AuthError("登录刷新服务暂时不可用，请稍后重试。")
     fresh = reply.json()
     if not isinstance(fresh.get("access_token"), str) or not fresh["access_token"]:

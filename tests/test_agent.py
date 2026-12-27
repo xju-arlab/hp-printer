@@ -240,3 +240,59 @@ def test_revoked_refresh_token_backs_off_and_recovers_after_relogin(monkeypatch)
         assert refresh_calls == 1
 
     asyncio.run(scenario())
+
+
+def test_rejected_refresh_token_is_rechecked_without_a_new_sign_in(monkeypatch):
+    import time
+
+    import jwt
+
+    from hp_printer import agent
+    from hp_printer.auth import RefreshRejectedError
+
+    secret = "test-signing-secret-at-least-32-bytes"
+    stored = {"access_token": jwt.encode({"exp": int(time.time()) - 60}, secret, algorithm="HS256"),
+              "refresh_token": "still-valid"}
+    fresh = {**stored, "access_token": jwt.encode({"exp": int(time.time()) + 1800}, secret, algorithm="HS256")}
+    replies = [RefreshRejectedError("wrong verdict"), fresh]
+
+    def fake_refresh(_):
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(agent, "load_tokens", lambda: dict(stored))
+    monkeypatch.setattr(agent, "save_tokens", lambda _: None)
+    monkeypatch.setattr(agent, "refresh_tokens", fake_refresh)
+
+    async def scenario():
+        creds = Credentials()
+        with pytest.raises(RefreshRejectedError):
+            await creds.access_token()
+        creds._rejected_at -= agent.REJECTED_REFRESH_RETRY_SECONDS
+        assert await creds.access_token() == fresh["access_token"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("rejected", "ipp_status", "login_required"), [
+    (True, b"\x04\x03", True),
+    (False, b"\x05\x02", False),
+])
+def test_print_only_asks_for_sign_in_when_the_token_is_rejected(tmp_path, monkeypatch, rejected, ipp_status, login_required):
+    from hp_printer.auth import AuthError, RefreshRejectedError
+
+    async def fail(_):
+        raise (RefreshRejectedError if rejected else AuthError)("failed")
+
+    monkeypatch.setattr(Credentials, "access_token", fail)
+    request = (b"\x02\x00\x00\x0b\x00\x00\x00\x01\x01"
+               b"\x47\x00\x12attributes-charset\x00\x05utf-8"
+               b"\x48\x00\x1battributes-natural-language\x00\x02en"
+               b"\x45\x00\x0bprinter-uri\x00\x2eipp://127.0.0.1:18765/printers/HP_DeskJet_4900\x03")
+    with mac_agent_client(tmp_path) as client:
+        reply = client.post("/printers/HP_DeskJet_4900", content=request, headers={"Content-Type": "application/ipp"})
+        assert reply.status_code == 200
+        assert reply.content[2:4] == ipp_status
+        assert client.get("/health").json()["loginRequired"] is login_required

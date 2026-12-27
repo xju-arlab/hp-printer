@@ -24,6 +24,19 @@ def login():
     session.close()
 
 
+@pytest.mark.parametrize(("server_text", "expected"), [
+    # Texts produced by the policies in xju-arlab/auth-login's Authentik blueprint.
+    ("注册信息无效。如该邮箱已注册，请直接登录；忘记密码可使用“找回密码”。", "可能已有账号"),
+    ("当前注册入口关闭。", "暂未开放注册"),
+    ("邮箱格式不正确，请检查后重新填写。", "邮箱格式不正确"),
+    ("some future policy text", "注册信息未通过验证"),
+])
+def test_registration_explains_policy_rejections(server_text, expected):
+    message = NativeRegistration.error_message({"non_field_errors": [{"string": server_text, "code": "invalid"}]})
+    assert expected in message
+    assert "some future" not in message
+
+
 @pytest.mark.parametrize("redirect_mode", ["http", "json"])
 def test_consent_uses_authentik_csrf_after_cookie_rotation(login, monkeypatch, redirect_mode):
     login.challenge = dict(CONSENT)

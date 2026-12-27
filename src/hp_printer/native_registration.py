@@ -92,6 +92,16 @@ class NativeRegistration:
     def error_message(errors):
         if not errors:
             return ""
+        if "non_field_errors" in errors:
+            # Every stage policy reports here, so recognise the known texts. The server never
+            # confirms that an address exists; keep that wording instead of asserting it.
+            text = str(errors["non_field_errors"])
+            if "邮箱已注册" in text:
+                return "这个邮箱无法注册，可能已有账号。请返回直接登录；忘记密码可使用“找回密码”。"
+            if "入口关闭" in text:
+                return "当前暂未开放注册，请联系管理员。"
+            if "邮箱格式" in text:
+                return "邮箱格式不正确，请检查后重新填写。"
         if "username" in errors:
             return "请检查用户名格式，或换一个用户名。"
         if "email" in errors:

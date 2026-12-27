@@ -74,3 +74,23 @@ def test_signing_key_client_trusts_certifi_without_system_certificates(monkeypat
         assert context is not None and context.cert_store_stats()["x509_ca"] > 0
     finally:
         auth.tls_context.cache_clear()
+
+
+@pytest.mark.parametrize(("status", "body", "rejected"), [
+    (400, '{"error": "invalid_grant"}', True),
+    (400, '{"error": "invalid_request"}', False),
+    (403, "<html>edge challenge</html>", False),
+    (401, "[]", False),
+    (502, "", False),
+])
+def test_only_invalid_grant_ends_the_sign_in(monkeypatch, status, body, rejected):
+    import httpx
+
+    from hp_printer import auth
+
+    real = httpx.Client
+    transport = httpx.MockTransport(lambda _: httpx.Response(status, text=body))
+    monkeypatch.setattr(auth.httpx, "Client", lambda **_: real(transport=transport))
+    with pytest.raises(AuthError) as caught:
+        auth.refresh_tokens({"refresh_token": "rt"})
+    assert isinstance(caught.value, auth.RefreshRejectedError) is rejected

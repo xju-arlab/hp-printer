@@ -3,7 +3,11 @@ import AppKit
 enum MonitorAppearance: String, CaseIterable, Identifiable {
     case system, light, dark
 
-    static let defaults = UserDefaults(suiteName: "top.icthub.printer")!
+    // The app's own bundle ID is not a valid suite name: macOS may return nil, and the app must use
+    // .standard for that same domain. Only the unbundled monitor needs to name the suite.
+    static let defaults = Bundle.main.bundleIdentifier == "top.icthub.printer"
+        ? UserDefaults.standard
+        : UserDefaults(suiteName: "top.icthub.printer") ?? .standard
     static let key = "monitorAppearance"
 
     static var selected: Self {

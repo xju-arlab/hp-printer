@@ -106,12 +106,17 @@ async def forward_document(req, transfer):
         await asyncio.gather(upload, disconnect, return_exceptions=True)
 
 
+# Recheck a rejected token now and then: a wrong verdict must not need a manual sign-in to clear.
+REJECTED_REFRESH_RETRY_SECONDS = 600
+
+
 class Credentials:
     def __init__(self):
         self.lock = asyncio.Lock()
         self._tokens: dict | None = None
         self._expiration: float = 0.0
         self._rejected_refresh: str | None = None
+        self._rejected_at = float("-inf")
 
     def invalidate(self):
         self._tokens = None
@@ -137,12 +142,14 @@ class Credentials:
                         tokens, expiration = fresh_stored, fresh_exp
                     if expiration < now + 90:
                         current_refresh = tokens.get("refresh_token", "")
-                        if current_refresh and current_refresh == self._rejected_refresh:
+                        if (current_refresh and current_refresh == self._rejected_refresh
+                                and time.monotonic() - self._rejected_at < REJECTED_REFRESH_RETRY_SECONDS):
                             raise RefreshRejectedError("登录授权已失效，请重新运行安装包并选择登录。")
                         try:
                             tokens = await asyncio.to_thread(refresh_tokens, tokens)
                         except RefreshRejectedError:
                             self._rejected_refresh = current_refresh or None
+                            self._rejected_at = time.monotonic()
                             self.invalidate()
                             raise
                         self._rejected_refresh = None
@@ -160,9 +167,14 @@ class Credentials:
                 if self._tokens is not None and self._expiration > now + 5:
                     return self._tokens["access_token"]
                 raise AuthError("暂时无法连接 ICTHub 登录服务，请检查网络后重试。") from exc
-            except (OSError, KeyError, ValueError, jwt.PyJWTError, AuthError) as exc:
+            except AuthError:
+                # The sign-in service is unavailable, not the sign-in itself.
+                if self._tokens is not None and self._expiration > now + 5:
+                    return self._tokens["access_token"]
+                raise
+            except (OSError, KeyError, ValueError, jwt.PyJWTError) as exc:
                 self.invalidate()
-                raise AuthError("请重新运行安装包登录算法与科研实验室账号。") from exc
+                raise RefreshRejectedError("请重新运行安装包登录算法与科研实验室账号。") from exc
 
 
 class Routing:
@@ -511,9 +523,13 @@ def create_agent(directory: Path | None = None, *, job_camera=False):
                     if camera_key:
                         headers[MONITOR_HEADER] = camera_key
                     status["loginRequired"] = False
-                except AuthError:
+                except RefreshRejectedError:
                     status["loginRequired"] = True
                     return Response(response_error(incoming, 0x0403, "Run ICTHub Printer to sign in again"),
+                                    media_type="application/ipp")
+                except AuthError:
+                    # Nothing was submitted yet, so the spooler can safely retry this job.
+                    return Response(response_error(incoming, 0x0502, "ICTHub sign-in service unavailable"),
                                     media_type="application/ipp")
             try:
                 if direct_cups:
